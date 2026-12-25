@@ -1,0 +1,18 @@
+project_id = "chess-team-web"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+
+[auth]
+enabled = true
+enable_signup = false
+minimum_password_length = 6
+
+[functions.game]
+verify_jwt = false
+
+[functions.admin]
+verify_jwt = false
