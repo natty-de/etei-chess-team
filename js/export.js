@@ -75,8 +75,8 @@ export function buildGamePgn(game, whiteName, blackName) {
 export function buildAllGamesPgn(games, profilesMap) {
   return games
     .map((g) => {
-      const w = profilesMap.get(g.white_id)?.display_name || "Unknown";
-      const b = profilesMap.get(g.black_id)?.display_name || "Unknown";
+      const w = g.white_id ? (profilesMap.get(g.white_id)?.display_name || "Deleted player") : "Deleted player";
+      const b = g.black_id ? (profilesMap.get(g.black_id)?.display_name || "Deleted player") : "Deleted player";
       return buildGamePgn(g, w, b);
     })
     .join("\n");
@@ -112,8 +112,8 @@ export function buildPlayerCsv(games, profilesMap) {
   const rows = [header.map(csvCell).join(",")];
 
   for (const g of games) {
-    const w = profilesMap.get(g.white_id)?.display_name || "Unknown";
-    const b = profilesMap.get(g.black_id)?.display_name || "Unknown";
+    const w = g.white_id ? (profilesMap.get(g.white_id)?.display_name || "Deleted player") : "Deleted player";
+    const b = g.black_id ? (profilesMap.get(g.black_id)?.display_name || "Deleted player") : "Deleted player";
     const date = (g.finished_at || g.created_at || "").slice(0, 10);
     const tc = formatTimeControl(g.time_initial_ms, g.time_increment_ms) || "No timer";
     const row = [

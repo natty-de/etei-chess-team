@@ -83,7 +83,7 @@ export function renderPlay(container, { profile, challengePeerId = null }) {
       const profiles = await fetchProfilesByIds(allIds);
       if (disposed) return;
 
-      const nameOf = (id) => profiles.get(id)?.display_name || "Unknown";
+      const nameOf = (id) => (id ? (profiles.get(id)?.display_name || "Deleted player") : "Deleted player");
       const otherOf = (g) => (g.white_id === profile.id ? g.black_id : g.white_id);
 
       const activeGames = myGames.filter((g) => g.status === "active");

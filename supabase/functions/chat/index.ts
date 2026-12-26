@@ -434,6 +434,70 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ blocked: true, peer_id: peerId });
       }
 
+      case "perm_delete_team": {
+        if (caller.role !== "admin") {
+          return errorResponse("Admin access required.", 403);
+        }
+        const rawIds = Array.isArray(body.message_ids) ? body.message_ids : [];
+        const ids = [...new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))];
+        if (ids.length === 0 || ids.length > 100) {
+          return errorResponse("Select between 1 and 100 team messages to delete.");
+        }
+
+        const { data: teamConv } = await admin
+          .from("chat_conversations")
+          .select("id")
+          .eq("kind", "team")
+          .maybeSingle();
+        if (!teamConv) return errorResponse("Team room not found.", 404);
+
+        // Strictly scope delete to the team conversation — private DMs can NEVER be touched!
+        const { data: deleted, error: delErr } = await admin
+          .from("chat_messages")
+          .delete()
+          .eq("conversation_id", teamConv.id)
+          .in("id", ids)
+          .select("id");
+
+        if (delErr) return errorResponse("Could not delete team messages.", 500);
+        return jsonResponse({ deleted_ids: (deleted ?? []).map((r) => r.id), conversation_id: teamConv.id });
+      }
+
+      case "reset_team_chat": {
+        if (caller.role !== "admin") {
+          return errorResponse("Admin access required.", 403);
+        }
+        const confirmText = typeof body.confirm_text === "string" ? body.confirm_text.trim() : "";
+        if (confirmText !== "RESET TEAM CHAT") {
+          return errorResponse('Type "RESET TEAM CHAT" to confirm.');
+        }
+
+        const { data: teamConv } = await admin
+          .from("chat_conversations")
+          .select("id")
+          .eq("kind", "team")
+          .maybeSingle();
+        if (!teamConv) return errorResponse("Team room not found.", 404);
+
+        const { count: beforeCount } = await admin
+          .from("chat_messages")
+          .select("id", { count: "exact", head: true })
+          .eq("conversation_id", teamConv.id);
+
+        const { error: delErr } = await admin
+          .from("chat_messages")
+          .delete()
+          .eq("conversation_id", teamConv.id);
+        if (delErr) return errorResponse("Could not reset team chat.", 500);
+
+        await admin
+          .from("chat_reads")
+          .update({ last_read_message_id: 0, updated_at: new Date().toISOString() })
+          .eq("conversation_id", teamConv.id);
+
+        return jsonResponse({ reset: true, deleted_count: beforeCount ?? 0, conversation_id: teamConv.id });
+      }
+
       case "unblock": {
         const peerId = typeof body.peer_id === "string" ? body.peer_id.trim() : "";
         if (!UUID_RE.test(peerId)) return errorResponse("Invalid user ID.");

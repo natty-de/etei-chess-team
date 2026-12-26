@@ -1,3 +1,4 @@
+import { logActivityEvent } from "../activity.js";
 import { createBoard } from "../board.js";
 import { Chess, buildReplaySnapshots, pairMoves } from "../chess-engine.js";
 import { createCoachPanel } from "../coach.js";
@@ -10,7 +11,17 @@ import {
   renderEngineLockedView,
 } from "../components.js";
 import { clear, confirmDialog, el, loadingState, scrollListToItem } from "../dom.js";
-import { createStockfish, formatScore, scoreToWinChance } from "../engine.js";
+import {
+  MAX_RATING,
+  MIN_RATING,
+  RATING_STEP,
+  chooseHumanLikeMove,
+  clampRating,
+  createStockfish,
+  formatScore,
+  ratingToConfig,
+  scoreToWinChance,
+} from "../engine.js";
 import { buildGamePgn, copyText, downloadFile } from "../export.js";
 import { createGameOptionsMenu, getStoredGameOptions } from "../game-options.js";
 import { showGameOverModal } from "../game-over-modal.js";
@@ -19,20 +30,63 @@ import { playSound } from "../sound.js";
 import { setPendingComputerReview } from "./review.js";
 
 const COACH_MUTE_KEY = "chess_team_computer_coach_muted";
+const RATING_KEY = "chess_team_engine_rating";
 
-const LEVEL_SETTINGS = {
-  1: { skillLevel: 0, depth: 2, movetime: 150, label: "Level 1 (Beginner)" },
-  2: { skillLevel: 3, depth: 3, movetime: 200, label: "Level 2" },
-  3: { skillLevel: 6, depth: 5, movetime: 300, label: "Level 3" },
-  4: { skillLevel: 9, depth: 6, movetime: 400, label: "Level 4" },
-  5: { skillLevel: 12, depth: 8, movetime: 550, label: "Level 5" },
-  6: { skillLevel: 15, depth: 9, movetime: 750, label: "Level 6" },
-  7: { skillLevel: 18, depth: 11, movetime: 1000, label: "Level 7" },
-  8: { skillLevel: 20, depth: 13, movetime: 1400, label: "Level 8 (Strongest)" },
-};
+function describeRating(r) {
+  if (r <= 450) return "Complete beginner";
+  if (r <= 750) return "Novice";
+  if (r <= 1100) return "Casual player";
+  if (r <= 1450) return "Club beginner";
+  if (r <= 1800) return "Intermediate";
+  if (r <= 2200) return "Strong club";
+  if (r <= 2650) return "Master level";
+  return "Grandmaster+";
+}
 
-export function renderComputer(container, { profile }) {
+/**
+ * Shared screen for both:
+ * - mode === "computer": Play vs computer (NO coach talk)
+ * - mode === "coach": Play Coach (live talking coach + replies)
+ */
+export function renderComputer(container, { profile, mode = "computer" } = {}) {
+  const isCoachMode = mode === "coach";
+  const isPlayerAccount = Boolean(profile && profile.active && profile.role === "player");
+  const pageTitle = isCoachMode ? "Play Coach" : "Play vs computer";
+  const botShortName = (r) => (isCoachMode ? `Coach (~${r})` : `Computer (~${r})`);
+
   clear(container);
+
+  // Play Coach is strictly for logged-in player accounts (hidden & blocked for visitors and admin).
+  if (isCoachMode && !isPlayerAccount) {
+    const isVisitor = !profile || !profile.active;
+    container.appendChild(
+      el(
+        "div",
+        { class: "stack", style: "max-width: 460px; margin: 0 auto;" },
+        el(
+          "div",
+          { class: "card stack-sm" },
+          el("h1", { text: "Play Coach" }),
+          el(
+            "div",
+            { class: "alert alert-warn" },
+            isVisitor
+              ? "Play Coach is for logged-in players only. Log in as a player to play with the live coach."
+              : "Play Coach is for player accounts only. Admin accounts can use Play vs computer instead.",
+          ),
+          el(
+            "div",
+            { class: "row" },
+            isVisitor ? el("a", { href: "#/login", class: "btn btn-primary", text: "Log in" }) : null,
+            el("a", { href: "#/computer", class: "btn btn-ghost", text: "Play vs computer" }),
+            el("a", { href: "#/", class: "btn btn-ghost", text: "Home" }),
+          ),
+        ),
+      ),
+    );
+    return () => {};
+  }
+
   container.appendChild(loadingState("Loading..."));
 
   let disposed = false;
@@ -46,7 +100,14 @@ export function renderComputer(container, { profile }) {
   let chess = new Chess();
   let humanColor = "w";
   let selectedColorChoice = "w";
-  let level = 3;
+  let rating = (() => {
+    try {
+      const saved = window.localStorage.getItem(RATING_KEY);
+      return saved ? clampRating(Number(saved)) : 1000;
+    } catch {
+      return 1000;
+    }
+  })();
   let flipped = false;
   let thinking = false;
   let gameOver = false;
@@ -58,6 +119,10 @@ export function renderComputer(container, { profile }) {
   let coach = null;
   let lastOpeningSpoken = "";
   let prevHumanScore = 50;
+
+  function saveRating(r) {
+    try { window.localStorage.setItem(RATING_KEY, String(r)); } catch {}
+  }
 
   function loadCoachMuted() {
     try { return window.localStorage.getItem(COACH_MUTE_KEY) === "1"; } catch { return false; }
@@ -105,7 +170,7 @@ export function renderComputer(container, { profile }) {
       const winner = chess.turn() === "w" ? "b" : "w";
       gameResult = winner === "w" ? "1-0" : "0-1";
       endReason = "checkmate";
-      endText = winner === humanColor ? "Checkmate — You win!" : "Checkmate — Computer wins.";
+      endText = winner === humanColor ? "Checkmate — You win!" : `Checkmate — ${isCoachMode ? "Coach" : "Computer"} wins.`;
     } else if (chess.isStalemate()) {
       gameResult = "1/2-1/2";
       endReason = "stalemate";
@@ -124,10 +189,20 @@ export function renderComputer(container, { profile }) {
       endText = "Draw by 50-move rule.";
     }
     playSound("end");
-    const wName = humanColor === "w" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
-    const bName = humanColor === "b" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
-    if (coach && !coach.isMuted()) coach.setComment(`${endText} Tap Review game to inspect key moments.`);
-    setPendingComputerReview({ pgn: chess.pgn(), result: gameResult || "*", whiteName: wName, blackName: bName });
+    logActivityEvent("game_end", { target: `${isCoachMode ? "coach" : "computer"}:${rating}:${gameResult}` });
+    const wName = humanColor === "w" ? (profile?.display_name || "You") : botShortName(rating);
+    const bName = humanColor === "b" ? (profile?.display_name || "You") : botShortName(rating);
+    if (isCoachMode && coach && !coach.isMuted()) {
+      coach.setComment(`${endText} Tap Review game to inspect key moments.`);
+    }
+    setPendingComputerReview({
+      pgn: chess.pgn(),
+      result: gameResult || "*",
+      whiteName: wName,
+      blackName: bName,
+      whiteRating: humanColor === "b" ? rating : null,
+      blackRating: humanColor === "w" ? rating : null,
+    });
     showGameOverModal({
       profile,
       result: gameResult || "*",
@@ -160,11 +235,11 @@ export function renderComputer(container, { profile }) {
   }
 
   function exportCurrentPgn() {
-    const wName = humanColor === "w" ? (profile?.display_name || "Player") : `Stockfish Lv ${level}`;
-    const bName = humanColor === "b" ? (profile?.display_name || "Player") : `Stockfish Lv ${level}`;
+    const wName = humanColor === "w" ? (profile?.display_name || "Player") : botShortName(rating);
+    const bName = humanColor === "b" ? (profile?.display_name || "Player") : botShortName(rating);
     return buildGamePgn(
       {
-        id: "computer",
+        id: isCoachMode ? "play-coach" : "computer",
         result: gameResult || "*",
         end_reason: endReason,
         pgn: chess.pgn(),
@@ -183,18 +258,22 @@ export function renderComputer(container, { profile }) {
     syncPlaying();
     try {
       const sf = ensureEngine();
-      const cfg = LEVEL_SETTINGS[level] || LEVEL_SETTINGS[3];
+      const cfg = ratingToConfig(rating);
       const fenNow = chess.fen();
       const res = await sf.analyze(fenNow, {
         skillLevel: cfg.skillLevel,
+        uciLimitStrength: cfg.useUciElo,
+        uciElo: cfg.uciElo,
         depth: cfg.depth,
         movetime: cfg.movetime,
+        multiPv: cfg.multiPv,
       });
       if (disposed || gameOver || chess.fen() !== fenNow) return;
-      if (res?.bestMove) {
-        const from = res.bestMove.slice(0, 2);
-        const to = res.bestMove.slice(2, 4);
-        const promotion = res.bestMove.length >= 5 ? res.bestMove[4] : undefined;
+      const pickedUci = cfg.humanize ? chooseHumanLikeMove(fenNow, res, rating) : res?.bestMove;
+      if (pickedUci) {
+        const from = pickedUci.slice(0, 2);
+        const to = pickedUci.slice(2, 4);
+        const promotion = pickedUci.length >= 5 ? pickedUci[4] : undefined;
         const played = chess.move(promotion ? { from, to, promotion } : { from, to });
         if (played) {
           replayPly = null;
@@ -221,10 +300,15 @@ export function renderComputer(container, { profile }) {
     endText = "";
     thinking = false;
     replayPly = null;
+    lastOpeningSpoken = "";
+    prevHumanScore = 50;
+    lastEvalFen = "";
+    lastEvalRes = null;
     humanColor = selectedColorChoice === "random"
       ? (Math.random() < 0.5 ? "w" : "b")
       : selectedColorChoice;
     flipped = humanColor === "b";
+    logActivityEvent("game_start", { target: `${isCoachMode ? "coach" : "computer"}:${rating}` });
     mountPlayShell();
     syncPlaying();
     if (humanColor === "b") {
@@ -234,15 +318,42 @@ export function renderComputer(container, { profile }) {
 
   function renderSetup() {
     disposePlayShell();
-    const levelSelect = el(
-      "select",
-      { class: "select" },
-      ...Object.entries(LEVEL_SETTINGS).map(([k, v]) =>
-        el("option", { value: k, text: v.label, selected: Number(k) === level }),
-      ),
-    );
-    levelSelect.addEventListener("change", () => {
-      level = Number(levelSelect.value);
+
+    const ratingValEl = el("div", { class: "rating-display" }, el("strong", { text: `~${rating}` }), el("span", { class: "small muted", text: ` ${describeRating(rating)} (approximate)` }));
+    const slider = el("input", {
+      type: "range",
+      class: "rating-slider",
+      min: String(MIN_RATING),
+      max: String(MAX_RATING),
+      step: String(RATING_STEP),
+      value: String(rating),
+      "aria-label": "Approximate opponent rating",
+    });
+
+    function updateRating(next) {
+      rating = clampRating(next);
+      saveRating(rating);
+      slider.value = String(rating);
+      clear(ratingValEl);
+      ratingValEl.appendChild(el("strong", { text: `~${rating}` }));
+      ratingValEl.appendChild(el("span", { class: "small muted", text: ` ${describeRating(rating)} (approximate)` }));
+    }
+
+    slider.addEventListener("input", () => updateRating(Number(slider.value)));
+
+    const minusBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm",
+      "aria-label": "Decrease rating by 50",
+      text: "−",
+      onClick: () => updateRating(rating - RATING_STEP),
+    });
+    const plusBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm",
+      "aria-label": "Increase rating by 50",
+      text: "+",
+      onClick: () => updateRating(rating + RATING_STEP),
     });
 
     const colorSeg = el("div", { class: "tabs" });
@@ -268,28 +379,51 @@ export function renderComputer(container, { profile }) {
     }
     syncColors();
 
+    const modeSwitchRow = isPlayerAccount
+      ? el(
+        "div",
+        { class: "row-between", style: "margin-top: 0.25rem;" },
+        el("span", { class: "small dim", text: isCoachMode ? "Want quiet practice without coach comments?" : "Want live comments and Q&A while playing?" }),
+        el("a", {
+          href: isCoachMode ? "#/computer" : "#/play-coach",
+          class: "btn btn-sm btn-ghost",
+          text: isCoachMode ? "Vs Computer" : "Play Coach",
+        }),
+      )
+      : null;
+
     clear(container);
     container.appendChild(
       el(
         "div",
-        { class: "stack", style: "max-width: 460px; margin: 0 auto;" },
+        { class: "stack", style: "max-width: 480px; margin: 0 auto;" },
         el(
           "div",
           { class: "card stack" },
-          el("h1", { text: "Play vs computer" }),
+          el("h1", { text: pageTitle }),
           el("p", {
             class: "small muted",
             style: "margin: 0;",
-            text: "Practice against Stockfish in your browser. Computer games are never saved and do not affect standings.",
+            text: isCoachMode
+              ? "Play against Stockfish with a live talking coach and replies. Practice only — not saved or counted in standings."
+              : "Quiet practice against Stockfish in your browser (no coach talk). Never saved or counted in standings.",
           }),
-          el("div", { class: "form-field" }, el("label", { text: "Strength" }), levelSelect),
+          el(
+            "div",
+            { class: "form-field" },
+            el("label", { text: "Opponent strength (approximate rating)" }),
+            ratingValEl,
+            el("div", { class: "rating-picker" }, minusBtn, slider, plusBtn),
+            el("div", { class: "row-between small dim" }, el("span", { text: "250" }), el("span", { text: "3200" })),
+          ),
           el("div", { class: "form-field" }, el("label", { text: "Your color" }), colorSeg),
           el("button", {
             type: "button",
             class: "btn btn-primary btn-block",
-            text: "Start game",
+            text: isCoachMode ? "Start coach game" : "Start game",
             onClick: startNewGame,
           }),
+          modeSwitchRow,
           el("a", { href: "#/", class: "btn btn-ghost", text: "Back to home" }),
         ),
       ),
@@ -309,7 +443,7 @@ export function renderComputer(container, { profile }) {
     const topCapSlot = el("div");
     const botNameEl = el("span", { class: "player-bar-name" });
     const botCapSlot = el("div");
-    const levelBadge = el("span", { class: "badge badge-cyan", text: `Level ${level}` });
+    const ratingBadge = el("span", { class: "badge badge-cyan", text: `~${rating}` });
     const statusEl = el("div", { style: "font-weight: 600;" });
     const undoBtn = el("button", {
       type: "button",
@@ -329,7 +463,7 @@ export function renderComputer(container, { profile }) {
       text: "Resign",
       onClick: async () => {
         const ok = await confirmDialog({
-          title: "Resign against computer?",
+          title: `Resign against ${isCoachMode ? "coach" : "computer"}?`,
           message: "This game is not saved.",
           confirmLabel: "Resign",
           danger: true,
@@ -341,10 +475,18 @@ export function renderComputer(container, { profile }) {
         endReason = "resignation";
         endText = "You resigned.";
         playSound("end");
+        logActivityEvent("game_end", { target: `${isCoachMode ? "coach" : "computer"}:${rating}:resign` });
         syncPlaying();
-        const wName = humanColor === "w" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
-        const bName = humanColor === "b" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
-        setPendingComputerReview({ pgn: chess.pgn(), result: gameResult, whiteName: wName, blackName: bName });
+        const wName = humanColor === "w" ? (profile?.display_name || "You") : botShortName(rating);
+        const bName = humanColor === "b" ? (profile?.display_name || "You") : botShortName(rating);
+        setPendingComputerReview({
+          pgn: chess.pgn(),
+          result: gameResult,
+          whiteName: wName,
+          blackName: bName,
+          whiteRating: humanColor === "b" ? rating : null,
+          blackRating: humanColor === "w" ? rating : null,
+        });
         showGameOverModal({
           profile,
           result: gameResult,
@@ -372,13 +514,15 @@ export function renderComputer(container, { profile }) {
       text: "Review game",
       onClick: () => {
         if (engine) engine.stop();
-        const wName = humanColor === "w" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
-        const bName = humanColor === "b" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
+        const wName = humanColor === "w" ? (profile?.display_name || "You") : botShortName(rating);
+        const bName = humanColor === "b" ? (profile?.display_name || "You") : botShortName(rating);
         setPendingComputerReview({
           pgn: chess.pgn(),
           result: gameResult || "*",
           whiteName: wName,
           blackName: bName,
+          whiteRating: humanColor === "b" ? rating : null,
+          blackRating: humanColor === "w" ? rating : null,
         });
         window.location.hash = "#/computer/review";
       },
@@ -409,33 +553,36 @@ export function renderComputer(container, { profile }) {
         opts = next;
         if (!opts.engine && evalEngine) evalEngine.stop();
         syncPlaying();
-        if (opts.engine && (opts.evalBar || opts.bestMoveArrow)) runOptionalEval();
+        if ((opts.engine && (opts.evalBar || opts.bestMoveArrow)) || isCoachMode) runOptionalEval();
       },
     });
 
-    loadOpeningsBook().catch(() => {});
-    coach = createCoachPanel({
-      profile,
-      mode: "bubble",
-      title: "Coach",
-      linkHref: "#/computer",
-      showMuteSwitch: true,
-      muted: loadCoachMuted(),
-      onMuteToggle: (m) => saveCoachMuted(m),
-      extraButtons: [{ label: "Hint", question: "What is the best move here? Give a short hint." }],
-      getContext: () => {
-        const snaps = buildReplaySnapshots(chess.pgn());
-        const ply = getActivePly(snaps);
-        const snap = snaps[ply];
-        return {
-          fen: snap?.fen || chess.fen(),
-          beforeFen: ply > 0 ? snaps[ply - 1].fen : null,
-          playedMoveSan: snap?.san || null,
-          moveHistorySan: snaps.slice(1, ply + 1).map((x) => x.san),
-          userColor: humanColor,
-        };
-      },
-    });
+    // Only Play Coach mode shows the live talking coach & replies!
+    if (isCoachMode) {
+      loadOpeningsBook().catch(() => {});
+      coach = createCoachPanel({
+        profile,
+        mode: "bubble",
+        title: "Coach",
+        linkHref: "#/play-coach",
+        showMuteSwitch: true,
+        muted: loadCoachMuted(),
+        onMuteToggle: (m) => saveCoachMuted(m),
+        extraButtons: [{ label: "Hint", question: "What is the best move here? Give a short hint." }],
+        getContext: () => {
+          const snaps = buildReplaySnapshots(chess.pgn());
+          const ply = getActivePly(snaps);
+          const snap = snaps[ply];
+          return {
+            fen: snap?.fen || chess.fen(),
+            beforeFen: ply > 0 ? snaps[ply - 1].fen : null,
+            playedMoveSan: snap?.san || null,
+            moveHistorySan: snaps.slice(1, ply + 1).map((x) => x.san),
+            userColor: humanColor,
+          };
+        },
+      });
+    }
 
     const layout = el(
       "div",
@@ -451,8 +598,8 @@ export function renderComputer(container, { profile }) {
       el(
         "div",
         { class: "card stack-sm" },
-        coach.element || null,
-        el("div", { class: "row-between" }, levelBadge, el("div", { class: "row" }, flipBtn, optionsMenu.element)),
+        coach?.element || null,
+        el("div", { class: "row-between" }, ratingBadge, el("div", { class: "row" }, flipBtn, optionsMenu.element)),
         statusEl,
         el("div", { class: "row" }, undoBtn, resignBtn, newGameBtn, reviewBtn),
         el("div", { class: "divider" }),
@@ -476,11 +623,11 @@ export function renderComputer(container, { profile }) {
             type: "button",
             class: "btn btn-sm btn-ghost",
             text: "Download .pgn",
-            onClick: () => downloadFile(`computer-lv${level}.pgn`, exportCurrentPgn(), "application/x-chess-pgn"),
+            onClick: () => downloadFile(`${isCoachMode ? "coach" : "computer"}-${rating}.pgn`, exportCurrentPgn(), "application/x-chess-pgn"),
           }),
         ),
         copyFeedback,
-        el("div", { class: "small dim", text: "Practice game — not saved or counted in standings." }),
+        el("div", { class: "small dim", text: "Practice game — approximate rating, not saved or counted in standings." }),
       ),
     );
 
@@ -505,27 +652,31 @@ export function renderComputer(container, { profile }) {
   }
 
   async function runOptionalEval() {
-    if (disposed || !playShell || !opts.engine || (!opts.evalBar && !opts.bestMoveArrow)) return;
+    if (disposed || !playShell) return;
+    if (!isCoachMode && (!opts.engine || (!opts.evalBar && !opts.bestMoveArrow))) return;
     if (thinking) return;
     const snapshots = buildReplaySnapshots(chess.pgn());
     const snap = snapshots[getActivePly(snapshots)];
     if (!snap) return;
     if (snap.fen === lastEvalFen && lastEvalRes) {
-      playShell.evalBar.update(scoreToWinChance(lastEvalRes.score), formatScore(lastEvalRes.score));
-      playShell.board.setArrows(opts.bestMoveArrow && lastEvalRes.bestMove ? bestMoveArrow(lastEvalRes.bestMove, "cyan") : []);
+      if (opts.engine) {
+        playShell.evalBar.update(scoreToWinChance(lastEvalRes.score), formatScore(lastEvalRes.score));
+        playShell.board.setArrows(opts.bestMoveArrow && lastEvalRes.bestMove ? bestMoveArrow(lastEvalRes.bestMove, "cyan") : []);
+      }
       return;
     }
     const runId = ++evalRunId;
     if (!evalEngine) evalEngine = createStockfish();
     try {
       const res = await evalEngine.analyze(snap.fen, { depth: 10 });
-      if (disposed || runId !== evalRunId || !res || !playShell || !opts.engine) return;
+      if (disposed || runId !== evalRunId || !res || !playShell) return;
       lastEvalFen = snap.fen;
       lastEvalRes = res;
-      playShell.evalBar.update(scoreToWinChance(res.score), formatScore(res.score));
-      playShell.board.setArrows(opts.bestMoveArrow && res.bestMove ? bestMoveArrow(res.bestMove, "cyan") : []);
-      // Coach speaks ONLY at key moments (opening name, blunder, missed chance, threat), not every move!
-      if (coach && !coach.isMuted() && !gameOver) {
+      if (opts.engine) {
+        playShell.evalBar.update(scoreToWinChance(res.score), formatScore(res.score));
+        playShell.board.setArrows(opts.bestMoveArrow && res.bestMove ? bestMoveArrow(res.bestMove, "cyan") : []);
+      }
+      if (isCoachMode && coach && !coach.isMuted() && !gameOver) {
         const hist = chess.history();
         const book = lookupBookMove(hist);
         if (book?.isBook && book.name && book.name !== lastOpeningSpoken) {
@@ -570,7 +721,6 @@ export function renderComputer(container, { profile }) {
       ? bestMoveArrow(lastEvalRes.bestMove, "cyan")
       : [];
 
-    // Update Chessground in place — zero blink, smooth piece slide!
     s.board.update({
       fen: snap.fen,
       orientation: flipped ? "b" : "w",
@@ -594,12 +744,12 @@ export function renderComputer(container, { profile }) {
       },
     });
 
-    if (opts.engine && (opts.evalBar || opts.bestMoveArrow) && !thinking && snap.fen !== lastEvalFen) {
+    if (((opts.engine && (opts.evalBar || opts.bestMoveArrow)) || isCoachMode) && !thinking && snap.fen !== lastEvalFen) {
       runOptionalEval();
     }
 
     const humanName = profile?.display_name || "You";
-    const botName = `Stockfish Lv ${level}`;
+    const botName = botShortName(rating);
     const topIsWhite = flipped;
     s.topNameEl.textContent = flipped ? humanName : botName;
     s.botNameEl.textContent = flipped ? botName : humanName;
@@ -626,7 +776,7 @@ export function renderComputer(container, { profile }) {
     let statusText;
     if (gameOver) statusText = endText;
     else if (!viewingLatest) statusText = `Viewing move ${activePly} of ${maxPly} — press End to keep playing.`;
-    else if (thinking) statusText = `Stockfish (Level ${level}) is thinking...`;
+    else if (thinking) statusText = `${botShortName(rating)} is thinking...`;
     else if (chess.inCheck()) statusText = "Your turn — check!";
     else statusText = "Your turn — drag or tap to move.";
 
@@ -689,7 +839,7 @@ export function renderComputer(container, { profile }) {
     if (disposed) return;
     if (activeId) {
       clear(container);
-      renderEngineLockedView(container, activeId, "Play vs computer");
+      renderEngineLockedView(container, activeId, pageTitle);
       return;
     }
     renderSetup();

@@ -1,3 +1,4 @@
+import { createVisitorNotice, initActivityTracker, logActivityEvent } from "./activity.js";
 import { createChallengeNotifier } from "./challenge-notifier.js";
 import { createChatNotifier } from "./chat-notifier.js";
 import { CONFIG, isConfigured } from "./config.js";
@@ -110,6 +111,7 @@ function parseRoute() {
   if (parts[0] === "settings") return { name: "settings" };
   if (parts[0] === "computer" && parts[1] === "review") return { name: "computer-review" };
   if (parts[0] === "computer") return { name: "computer" };
+  if (parts[0] === "play-coach") return { name: "play-coach" };
   if (parts[0] === "analysis") return { name: "analysis", gameId: params.get("game") || null, fen: params.get("fen") || null };
   if (parts[0] === "credits") return { name: "credits" };
   if (parts[0] === "player" && parts[1]) return { name: "player", id: parts[1] };
@@ -314,7 +316,7 @@ function renderHeader(route) {
       "#/computer",
       "computer",
       "Play vs computer",
-      route.name === "computer" || route.name === "computer-review",
+      route.name === "computer" || route.name === "play-coach" || route.name === "computer-review",
     ),
     navIconLink(
       "analysis",
@@ -375,6 +377,18 @@ async function syncAccountPreferences() {
   }
 }
 
+const BIT_HIDDEN_ROUTES = new Set([
+  "game",
+  "computer",
+  "play-coach",
+  "analysis",
+  "review",
+  "computer-review",
+  "chat",
+  "chat-team",
+  "chat-dm",
+]);
+
 function renderRoute() {
   closeDrawer();
   if (typeof routeCleanup === "function") {
@@ -392,7 +406,9 @@ function renderRoute() {
 
   const route = parseRoute();
   helpWidget.syncAccount(currentProfile);
+  helpWidget.setVisible(!BIT_HIDDEN_ROUTES.has(route.name));
   document.body.classList.toggle("has-chat-open", route.name === "chat-team" || route.name === "chat-dm");
+  logActivityEvent("page_view", { page: currentHash });
   renderHeader(route);
 
   // Back arrow at top left of every inner page (except Home)
@@ -406,7 +422,7 @@ function renderRoute() {
 
   switch (route.name) {
     case "home":
-      renderHome(viewTarget);
+      renderHome(viewTarget, { profile: currentProfile });
       break;
     case "players":
       routeCleanup = renderPlayers(viewTarget, { profile: currentProfile, presence });
@@ -436,7 +452,10 @@ function renderRoute() {
       routeCleanup = renderReview(viewTarget, route.id, { profile: currentProfile });
       break;
     case "computer":
-      routeCleanup = renderComputer(viewTarget, { profile: currentProfile });
+      routeCleanup = renderComputer(viewTarget, { profile: currentProfile, mode: "computer" });
+      break;
+    case "play-coach":
+      routeCleanup = renderComputer(viewTarget, { profile: currentProfile, mode: "coach" });
       break;
     case "computer-review":
       routeCleanup = renderReview(viewTarget, null, { profile: currentProfile, isComputer: true });
@@ -465,6 +484,7 @@ function renderRoute() {
         onSignedIn: async (profile) => {
           currentProfile = profile;
           helpWidget.syncAccount(profile);
+          logActivityEvent("login");
           await syncAccountPreferences();
           presence.start(profile);
           challengeNotifier.start(profile);
@@ -498,7 +518,7 @@ function renderRoute() {
       });
       break;
     default:
-      renderHome(viewTarget);
+      renderHome(viewTarget, { profile: currentProfile });
       break;
   }
 }
@@ -537,6 +557,11 @@ async function init() {
     }
   }
 
+  initActivityTracker({ getProfile: () => currentProfile });
+  if (!currentProfile) {
+    const notice = createVisitorNotice();
+    if (notice) document.body.appendChild(notice);
+  }
   window.addEventListener("hashchange", renderRoute);
   renderRoute();
 }

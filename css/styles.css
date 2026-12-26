@@ -2363,8 +2363,125 @@ body.has-chat-open .help-widget-root {
 
 @media (max-width: 480px) {
   .help-fab {
-    width: 38px;
-    height: 38px;
-    font-size: 1.05rem;
+    width: 40px;
+    height: 40px;
+  }
+}
+
+.help-fab {
+  touch-action: none;
+  cursor: grab;
+}
+
+.help-fab.dragging {
+  cursor: grabbing;
+  opacity: 1;
+  transform: scale(1.06);
+  transition: none;
+}
+
+.help-widget-root.align-left {
+  align-items: flex-start;
+}
+
+/* Readable bug report cards */
+.report-card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.45rem;
+}
+
+.report-title {
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.report-details-box {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.45rem 0.6rem;
+}
+
+.report-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+}
+
+/* Visitor logging notice */
+.visitor-notice {
+  max-width: var(--max-width);
+  margin: 0.5rem auto 1rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+/* Rating slider picker */
+.rating-display {
+  display: flex;
+  align-items: baseline;
+  gap: 0.3rem;
+  font-size: 1.05rem;
+}
+
+.rating-picker {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.rating-slider {
+  flex: 1 1 auto;
+  accent-color: var(--accent);
+  height: 6px;
+  cursor: pointer;
+}
+
+.chat-select-cb {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  margin: 0 0.25rem 0 0;
+  cursor: pointer;
+}
+
+/* Phone 360px top menu icons: spread evenly edge-to-edge with zero overflow */
+@media (max-width: 520px) {
+  .header-inner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.4rem;
+    padding: 0.5rem 0.55rem 0.4rem;
+  }
+
+  .header-inner .brand {
+    justify-content: center;
+  }
+
+  .header-inner .brand-name {
+    max-width: none;
+  }
+
+  .nav-links {
+    width: 100%;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    gap: 0;
+  }
+
+  .icon-nav-link {
+    flex: 1 1 0;
+    min-width: 0;
+    width: auto;
+    height: 36px;
+    padding: 0;
   }
 }

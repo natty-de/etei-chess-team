@@ -1,4 +1,4 @@
-import { alertBox, clear, confirmDialog, el, emptyState, loadingState } from "../dom.js";
+import { alertBox, clear, closeModal, confirmDialog, el, emptyState, loadingState, showModal } from "../dom.js";
 import { createNavIcon } from "../icons.js";
 import { appendSafeLinkedText } from "../linkify.js";
 import {
@@ -54,6 +54,8 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
   let roomErrSlot = null;
   let editingMsgId = null;
   let sending = false;
+  let selectMode = false;
+  const selectedIds = new Set();
 
   const isAdmin = profile.role === "admin";
 
@@ -218,6 +220,56 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
     container.appendChild(shell);
   }
 
+  function openResetTeamChatModal() {
+    const confirmInput = el("input", {
+      type: "text",
+      class: "input",
+      placeholder: "Type RESET TEAM CHAT",
+      autocomplete: "off",
+      style: "margin-top: 0.6rem;",
+    });
+    const errEl = el("div", { style: "margin-top: 0.45rem;" });
+    const goBtn = el("button", {
+      type: "button",
+      class: "btn btn-danger btn-block",
+      style: "margin-top: 0.7rem;",
+      disabled: true,
+      text: "Reset team chat permanently",
+      onClick: async () => {
+        clear(errEl);
+        if (confirmInput.value.trim() !== "RESET TEAM CHAT") {
+          errEl.appendChild(alertBox('Type "RESET TEAM CHAT" exactly to confirm.', "error"));
+          return;
+        }
+        goBtn.disabled = true;
+        goBtn.textContent = "Resetting...";
+        try {
+          await chatAction({ action: "reset_team_chat", confirm_text: "RESET TEAM CHAT" });
+          closeModal(null);
+          messages = [];
+          selectedIds.clear();
+          selectMode = false;
+          renderRoomHeader();
+          renderMessages();
+          if (chatNotifier) chatNotifier.refresh();
+        } catch (err) {
+          errEl.appendChild(alertBox(err.message || "Could not reset team chat.", "error"));
+          goBtn.disabled = confirmInput.value.trim() !== "RESET TEAM CHAT";
+          goBtn.textContent = "Reset team chat permanently";
+        }
+      },
+    });
+    confirmInput.addEventListener("input", () => {
+      goBtn.disabled = confirmInput.value.trim() !== "RESET TEAM CHAT";
+    });
+    showModal({
+      title: "Reset team chat?",
+      message: "This permanently deletes ALL messages in the Team room for everyone. Private chats are NOT affected.",
+      bodyNode: el("div", {}, confirmInput, errEl, goBtn),
+      buttons: [{ label: "Cancel", value: null, class: "btn btn-ghost" }],
+    });
+  }
+
   function renderRoomHeader() {
     if (!headerSlot || !activeConv) return;
     clear(headerSlot);
@@ -241,6 +293,61 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
     );
 
     const rightItems = [];
+    if (isTeam && isAdmin) {
+      rightItems.push(
+        el("button", {
+          type: "button",
+          class: selectMode ? "btn btn-sm btn-primary" : "btn btn-sm btn-ghost",
+          text: selectMode ? "Done" : "Select",
+          onClick: () => {
+            selectMode = !selectMode;
+            if (!selectMode) selectedIds.clear();
+            renderRoomHeader();
+            renderMessages();
+          },
+        }),
+      );
+      if (selectMode && selectedIds.size > 0) {
+        rightItems.push(
+          el("button", {
+            type: "button",
+            class: "btn btn-sm btn-danger",
+            text: `Delete (${selectedIds.size})`,
+            onClick: async () => {
+              const ids = [...selectedIds];
+              const ok = await confirmDialog({
+                title: `Permanently delete ${ids.length} message(s)?`,
+                message: "These team messages will vanish for everyone with no placeholder.",
+                confirmLabel: "Delete permanently",
+                danger: true,
+              });
+              if (!ok) return;
+              clear(roomErrSlot);
+              try {
+                const res = await chatAction({ action: "perm_delete_team", message_ids: ids });
+                const gone = new Set(res?.deleted_ids || ids);
+                messages = messages.filter((m) => !gone.has(m.id));
+                selectedIds.clear();
+                selectMode = false;
+                renderRoomHeader();
+                renderMessages();
+                if (chatNotifier) chatNotifier.refresh();
+              } catch (err) {
+                roomErrSlot.appendChild(alertBox(err.message || "Could not delete selected messages.", "error"));
+              }
+            },
+          }),
+        );
+      }
+      rightItems.push(
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-danger",
+          text: "Reset chat",
+          onClick: () => openResetTeamChatModal(),
+        }),
+      );
+    }
     if (!isTeam) {
       rightItems.push(
         el("a", {
@@ -388,23 +495,36 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
               {
                 type: "button",
                 class: "chat-del-btn",
-                "aria-label": "Delete message",
-                title: "Delete message",
+                "aria-label": isAdmin && activeConv?.kind === "team" ? "Permanently delete message" : "Delete message",
+                title: isAdmin && activeConv?.kind === "team" ? "Delete permanently (no placeholder)" : "Delete message",
                 onClick: async () => {
+                  const permTeam = isAdmin && activeConv?.kind === "team";
                   const ok = await confirmDialog({
-                    title: "Delete message?",
-                    message: "It will be replaced with 'message deleted'.",
-                    confirmLabel: "Delete",
+                    title: permTeam ? "Permanently delete message?" : "Delete message?",
+                    message: permTeam
+                      ? "It will be removed completely for everyone with no 'message deleted' placeholder."
+                      : "It will be replaced with 'message deleted'.",
+                    confirmLabel: permTeam ? "Delete permanently" : "Delete",
                     danger: true,
                   });
                   if (!ok) return;
                   try {
-                    const res = await chatAction({ action: "delete", message_id: m.id });
-                    if (editingMsgId === m.id) editingMsgId = null;
-                    const idx = messages.findIndex((x) => x.id === m.id);
-                    if (idx !== -1 && res?.message) {
-                      messages[idx] = { ...messages[idx], body: "", deleted_at: res.message.deleted_at };
+                    if (permTeam) {
+                      await chatAction({ action: "perm_delete_team", message_ids: [m.id] });
+                      if (editingMsgId === m.id) editingMsgId = null;
+                      messages = messages.filter((x) => x.id !== m.id);
+                      selectedIds.delete(m.id);
+                      renderRoomHeader();
                       renderMessages();
+                      if (chatNotifier) chatNotifier.refresh();
+                    } else {
+                      const res = await chatAction({ action: "delete", message_id: m.id });
+                      if (editingMsgId === m.id) editingMsgId = null;
+                      const idx = messages.findIndex((x) => x.id === m.id);
+                      if (idx !== -1 && res?.message) {
+                        messages[idx] = { ...messages[idx], body: "", deleted_at: res.message.deleted_at };
+                        renderMessages();
+                      }
                     }
                   } catch (err) {
                     clear(roomErrSlot);
@@ -417,12 +537,27 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
           );
         }
 
+        const selectCheckbox = (isAdmin && activeConv?.kind === "team" && selectMode)
+          ? el("input", {
+            type: "checkbox",
+            class: "chat-select-cb",
+            checked: selectedIds.has(m.id),
+            "aria-label": "Select message",
+            onChange: (e) => {
+              if (e.target.checked) selectedIds.add(m.id);
+              else selectedIds.delete(m.id);
+              renderRoomHeader();
+            },
+          })
+          : null;
+
         const metaRow = el(
           "div",
           { class: "chat-bubble-meta" },
+          selectCheckbox,
           el("span", {
             class: "chat-sender-name",
-            text: isMine ? "You" : (m.sender_name || "Member"),
+            text: isMine ? "You" : (m.sender_name || "Deleted player"),
           }),
           el("span", { class: "dim", text: formatMsgTime(m.created_at) }),
           isEdited ? el("span", { class: "edited-tag", text: "edited" }) : null,
@@ -625,7 +760,27 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
 
       if (chatNotifier) {
         unsubMsgs = chatNotifier.subscribeMessages(async (payload) => {
-          if (disposed || !activeConv || !payload?.new) return;
+          if (disposed || !activeConv) return;
+
+          if (payload?.eventType === "DELETE") {
+            const oldId = payload?.old?.id;
+            if (oldId) {
+              const prevLen = messages.length;
+              messages = messages.filter((m) => m.id !== oldId);
+              selectedIds.delete(oldId);
+              if (messages.length !== prevLen) renderMessages();
+            } else {
+              // Fallback: refresh team room if full reset or missing old.id
+              const fresh = await fetchConversationMessages(activeConv.id, null, PAGE_SIZE).catch(() => null);
+              if (!disposed && fresh) {
+                messages = fresh.slice().reverse();
+                renderMessages();
+              }
+            }
+            return;
+          }
+
+          if (!payload?.new) return;
           const row = payload.new;
           if (row.conversation_id !== activeConv.id) return;
 
@@ -645,9 +800,11 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
 
           if (payload.eventType === "INSERT" && !messages.some((m) => m.id === row.id)) {
             let senderName = row.sender_id === profile.id ? profile.display_name : "";
-            if (!senderName) {
+            if (!senderName && row.sender_id) {
               const profs = await fetchProfilesByIds([row.sender_id]).catch(() => new Map());
-              senderName = profs.get(row.sender_id)?.display_name || "Member";
+              senderName = profs.get(row.sender_id)?.display_name || "Deleted player";
+            } else if (!row.sender_id) {
+              senderName = "Deleted player";
             }
             if (disposed) return;
             const nearBottom = msgListEl

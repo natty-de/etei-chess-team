@@ -60,11 +60,15 @@ export function createChangePasswordCard() {
 
 /**
  * Shared recovery email card (used in Profile and Settings for both players & admin).
+ * - Shows inputs ONLY when no email is saved, or after tapping "Change".
+ * - Otherwise displays saved email as plain text (with "Confirmed" / "Pending" badge) and a "Change" button.
  */
 export function createRecoveryEmailCard() {
   const card = el("section", { class: "card stack-sm" }, loadingState("Loading recovery email..."));
+  let editing = false;
 
-  async function loadRecovery(notice = null) {
+  async function loadRecovery(notice = null, forceEdit = false) {
+    editing = forceEdit;
     clear(card);
     card.appendChild(el("h2", { text: "Recovery email (optional)" }));
     card.appendChild(
@@ -76,17 +80,57 @@ export function createRecoveryEmailCard() {
     );
 
     const rec = await fetchMyRecoveryEmail();
+    const hasSaved = Boolean(rec?.confirmed_email || rec?.pending_email);
     const recMsg = el("div");
     if (notice) recMsg.appendChild(alertBox(notice, "info"));
-    if (rec?.confirmed_email) {
-      card.appendChild(alertBox(`Confirmed recovery email: ${rec.confirmed_email}`, "info"));
-    }
-    if (rec?.pending_email) {
+    card.appendChild(recMsg);
+
+    // Saved view: plain text email + Confirmed / Pending badge + Change button (no input shown!)
+    if (hasSaved && !editing) {
+      if (rec?.confirmed_email) {
+        card.appendChild(
+          el(
+            "div",
+            { class: "report-details-box row-between" },
+            el("span", { class: "small", text: rec.confirmed_email }),
+            el("span", { class: "badge badge-cyan", text: "Confirmed" }),
+          ),
+        );
+      }
+      if (rec?.pending_email) {
+        card.appendChild(
+          el(
+            "div",
+            { class: "report-details-box stack-sm", style: "gap: 0.25rem;" },
+            el(
+              "div",
+              { class: "row-between" },
+              el("span", { class: "small", text: rec.pending_email }),
+              el("span", { class: "badge", text: "Pending" }),
+            ),
+            el("span", {
+              class: "small dim",
+              text: "Check your Gmail inbox and click the confirmation link.",
+            }),
+          ),
+        );
+      }
       card.appendChild(
-        alertBox(`Pending confirmation: ${rec.pending_email}. Check your inbox and click the link.`, "warn"),
+        el(
+          "div",
+          { class: "row" },
+          el("button", {
+            type: "button",
+            class: "btn btn-sm btn-primary",
+            text: "Change",
+            onClick: () => loadRecovery(null, true),
+          }),
+        ),
       );
+      return;
     }
 
+    // Input view: shown when no recovery email is saved OR after tapping "Change"
     const emailInput = el("input", {
       class: "input",
       type: "email",
@@ -103,10 +147,9 @@ export function createRecoveryEmailCard() {
     const sendBtn = el("button", {
       type: "submit",
       class: "btn btn-primary",
-      text: rec?.confirmed_email ? "Change recovery email" : "Send confirmation link",
+      text: hasSaved ? "Send new confirmation link" : "Send confirmation link",
     });
 
-    card.appendChild(recMsg);
     card.appendChild(
       el(
         "form",
@@ -125,11 +168,11 @@ export function createRecoveryEmailCard() {
               });
               emailInput.value = "";
               pwInput.value = "";
-              await loadRecovery("Confirmation link sent! Check your Gmail inbox and click the link.");
+              await loadRecovery("Confirmation link sent! Check your Gmail inbox and click the link.", false);
             } catch (err) {
               recMsg.appendChild(alertBox(err.message || "Could not send confirmation link.", "error"));
               sendBtn.disabled = false;
-              sendBtn.textContent = rec?.confirmed_email ? "Change recovery email" : "Send confirmation link";
+              sendBtn.textContent = hasSaved ? "Send new confirmation link" : "Send confirmation link";
             }
           },
         },
@@ -139,10 +182,18 @@ export function createRecoveryEmailCard() {
           "div",
           { class: "row" },
           sendBtn,
-          rec?.confirmed_email || rec?.pending_email
+          hasSaved
             ? el("button", {
               type: "button",
               class: "btn btn-ghost",
+              text: "Cancel",
+              onClick: () => loadRecovery(null, false),
+            })
+            : null,
+          hasSaved
+            ? el("button", {
+              type: "button",
+              class: "btn btn-danger",
               text: "Remove email",
               onClick: async () => {
                 if (!pwInput.value) {
@@ -160,7 +211,7 @@ export function createRecoveryEmailCard() {
                 clear(recMsg);
                 try {
                   await recoveryAction({ action: "remove_email", current_password: pwInput.value });
-                  await loadRecovery("Recovery email removed.");
+                  await loadRecovery("Recovery email removed.", false);
                 } catch (err) {
                   recMsg.appendChild(alertBox(err.message || "Could not remove email.", "error"));
                 }
@@ -172,6 +223,6 @@ export function createRecoveryEmailCard() {
     );
   }
 
-  loadRecovery();
+  loadRecovery(null, false);
   return card;
 }

@@ -103,7 +103,8 @@ export function renderGame(container, gameId, { profile }) {
   }
 
   function nameOf(id) {
-    return profiles.get(id)?.display_name || "Unknown";
+    if (!id) return "Deleted player";
+    return profiles.get(id)?.display_name || "Deleted player";
   }
 
   function gameSignature(g) {
@@ -1316,9 +1317,13 @@ export function renderGame(container, gameId, { profile }) {
             el(
               "div",
               { class: "small muted" },
-              el("a", { href: `#/player/${game.white_id}`, text: nameOf(game.white_id) }),
+              game.white_id
+                ? el("a", { href: `#/player/${game.white_id}`, text: nameOf(game.white_id) })
+                : el("span", { class: "muted", text: "Deleted player" }),
               " (White) vs ",
-              el("a", { href: `#/player/${game.black_id}`, text: nameOf(game.black_id) }),
+              game.black_id
+                ? el("a", { href: `#/player/${game.black_id}`, text: nameOf(game.black_id) })
+                : el("span", { class: "muted", text: "Deleted player" }),
               " (Black)",
             ),
             el("div", { class: "small dim", text: [reason || "Result only (no moves)", dateStr].filter(Boolean).join(" · ") }),

@@ -16,8 +16,8 @@ import {
   shortResult,
   showModal,
 } from "../dom.js";
-import { adminAction, helpAction } from "../supabase.js";
-import { copyText } from "../export.js";
+import { adminAction, helpAction, activityAction } from "../supabase.js";
+import { copyText, downloadFile } from "../export.js";
 
 export function renderAdmin(container, { profile }) {
   clear(container);
@@ -33,7 +33,7 @@ export function renderAdmin(container, { profile }) {
 
   let disposed = false;
 
-  let activeTab = "players"; // 'players' | 'games' | 'create' | 'reports'
+  let activeTab = "players"; // 'players' | 'games' | 'create' | 'reports' | 'activity'
   let playersCache = [];
   let gamesCache = [];
   let activeCreateBoard = null;
@@ -63,7 +63,8 @@ export function renderAdmin(container, { profile }) {
   }
 
   function nameOf(id) {
-    return playersCache.find((p) => p.id === id)?.display_name || "Unknown";
+    if (!id) return "Deleted player";
+    return playersCache.find((p) => p.id === id)?.display_name || "Deleted player";
   }
 
   async function refreshAll() {
@@ -77,12 +78,13 @@ export function renderAdmin(container, { profile }) {
 
   function renderTabs() {
     clear(tabsSlot);
-    tabsSlot.style.gridTemplateColumns = "repeat(4, minmax(0, 1fr))";
+    tabsSlot.style.gridTemplateColumns = "repeat(5, minmax(0, 1fr))";
     for (const [key, label] of [
       ["players", "Players"],
       ["games", "Games"],
-      ["create", "Create game"],
+      ["create", "Create"],
       ["reports", "Reports"],
+      ["activity", "Activity"],
     ]) {
       tabsSlot.appendChild(
         el("button", {
@@ -153,13 +155,69 @@ export function renderAdmin(container, { profile }) {
     showModal({
       title: `Set password: ${player.display_name}`,
       message: `Username: @${player.username}`,
-      bodyNode: el("div", {}, pwInput, confirmInput, errEl),
+      bodyNode: el("div", {}, pwInput, confirmInput, errEl, submit),
       buttons: [{ label: "Close", value: null, class: "btn btn-ghost" }],
+    });
+  }
+
+  function openDeleteForeverModal(player) {
+    const confirmInput = el("input", {
+      type: "text",
+      class: "input",
+      autocomplete: "off",
+      autocapitalize: "none",
+      spellcheck: "false",
+      placeholder: `Type ${player.username} to confirm`,
+      style: "margin-top: 0.65rem;",
+    });
+    const errEl = el("div", { style: "margin-top: 0.45rem;" });
+    const delBtn = el("button", {
+      type: "button",
+      class: "btn btn-danger btn-block",
+      style: "margin-top: 0.7rem;",
+      disabled: true,
+      text: "Delete forever",
+      onClick: async () => {
+        clear(errEl);
+        if (confirmInput.value.trim().toLowerCase() !== player.username.toLowerCase()) {
+          errEl.appendChild(alertBox(`Type "${player.username}" exactly to confirm.`, "error"));
+          return;
+        }
+        delBtn.disabled = true;
+        delBtn.textContent = "Deleting...";
+        try {
+          await adminAction({
+            action: "delete_forever",
+            player_id: player.id,
+            confirm_username: player.username,
+          });
+          closeModal(null);
+          setMsg(`Deleted ${player.display_name} (@${player.username}) forever. Their games and old chat messages stay as "Deleted player", and the username is now free.`, "info");
+          await refreshAll();
+          renderPlayersTab();
+        } catch (err) {
+          errEl.appendChild(alertBox(err.message || "Could not delete player.", "error"));
+          delBtn.disabled = confirmInput.value.trim().toLowerCase() !== player.username.toLowerCase();
+          delBtn.textContent = "Delete forever";
+        }
+      },
+    });
+
+    confirmInput.addEventListener("input", () => {
+      delBtn.disabled = confirmInput.value.trim().toLowerCase() !== player.username.toLowerCase();
+    });
+
+    showModal({
+      title: `Delete ${player.display_name} forever?`,
+      message: `This permanently deletes @${player.username}'s login, recovery email, preferences, coach chats, and usage identity, and frees the username. Their games and old chat messages remain shown as "Deleted player".`,
+      bodyNode: el("div", {}, confirmInput, errEl, delBtn),
+      buttons: [{ label: "Cancel", value: null, class: "btn btn-ghost" }],
     });
   }
 
   function renderPlayersTab() {
     clear(contentSlot);
+    const conflictSlot = el("div");
 
     const usernameInput = el("input", {
       id: "admin-username",
@@ -197,10 +255,51 @@ export function renderAdmin(container, { profile }) {
           onSubmit: async (e) => {
             e.preventDefault();
             setMsg("");
+            clear(conflictSlot);
+            const cleanUser = usernameInput.value.trim().toLowerCase();
+            // Offer Restore / Delete forever right away if username belongs to a removed player
+            const removedMatch = playersCache.find(
+              (p) => !p.active && p.role === "player" && p.username.toLowerCase() === cleanUser,
+            );
+            if (removedMatch) {
+              conflictSlot.appendChild(
+                el(
+                  "div",
+                  { class: "alert alert-warn stack-sm" },
+                  el("span", { text: `@${removedMatch.username} belongs to removed player "${removedMatch.display_name}". Restore them or delete forever to reuse the username:` }),
+                  el(
+                    "div",
+                    { class: "row" },
+                    el("button", {
+                      type: "button",
+                      class: "btn btn-sm btn-primary",
+                      text: "Restore",
+                      onClick: async () => {
+                        try {
+                          await adminAction({ action: "restore", player_id: removedMatch.id });
+                          setMsg(`${removedMatch.display_name} has been restored.`, "info");
+                          await refreshAll();
+                          renderPlayersTab();
+                        } catch (err) {
+                          setMsg(err.message || "Could not restore player.", "error");
+                        }
+                      },
+                    }),
+                    el("button", {
+                      type: "button",
+                      class: "btn btn-sm btn-danger",
+                      text: "Delete forever",
+                      onClick: () => openDeleteForeverModal(removedMatch),
+                    }),
+                  ),
+                ),
+              );
+              return;
+            }
+
             addBtn.disabled = true;
             addBtn.textContent = "Adding...";
             try {
-              const cleanUser = usernameInput.value.trim().toLowerCase();
               await adminAction({
                 action: "add",
                 username: cleanUser,
@@ -222,19 +321,22 @@ export function renderAdmin(container, { profile }) {
         el("div", { class: "form-field" }, el("label", { for: "admin-username", text: "Username" }), usernameInput),
         el("div", { class: "form-field" }, el("label", { for: "admin-display-name", text: "Display name" }), displayNameInput),
         el("div", { class: "form-field" }, el("label", { for: "admin-password", text: "Starting password" }), passwordInput),
+        conflictSlot,
         el("div", { class: "row" }, addBtn),
       ),
     );
 
-    const listCard = el("section", { class: "card stack-sm" }, el("h2", { text: "Players" }));
-    if (playersCache.length === 0) {
-      listCard.appendChild(emptyState("No players found."));
+    const activePlayers = playersCache.filter((p) => p.active);
+    const removedPlayers = playersCache.filter((p) => !p.active && p.role === "player");
+
+    const listCard = el("section", { class: "card stack-sm" }, el("h2", { text: "Active players" }));
+    if (activePlayers.length === 0) {
+      listCard.appendChild(emptyState("No active players found."));
     } else {
       const list = el("div", { class: "list" });
-      for (const p of playersCache) {
+      for (const p of activePlayers) {
         const badges = [];
         if (p.role === "admin") badges.push(el("span", { class: "badge badge-cyan", text: "Admin" }));
-        if (!p.active) badges.push(el("span", { class: "badge badge-danger", text: "Removed" }));
 
         const actions = [];
         if (p.role === "player") {
@@ -245,10 +347,6 @@ export function renderAdmin(container, { profile }) {
               text: "Set password",
               onClick: () => openSetPasswordModal(p),
             }),
-          );
-        }
-        if (p.role === "player" && p.active) {
-          actions.push(
             el("button", {
               type: "button",
               class: "btn btn-sm btn-danger",
@@ -257,7 +355,7 @@ export function renderAdmin(container, { profile }) {
                 const ok = await confirmDialog({
                   title: `Remove ${p.display_name}?`,
                   message:
-                    "This will block their login, cancel their open games, and hide them from standings and the opponent list. Finished games stay.",
+                    "This will block their login, cancel their open games, and move them to the Removed list. Finished games stay.",
                   confirmLabel: "Remove player",
                   danger: true,
                 });
@@ -265,7 +363,7 @@ export function renderAdmin(container, { profile }) {
                 setMsg("");
                 try {
                   await adminAction({ action: "remove", player_id: p.id });
-                  setMsg(`${p.display_name} has been removed.`, "info");
+                  setMsg(`${p.display_name} moved to Removed.`, "info");
                   await refreshAll();
                   renderPlayersTab();
                 } catch (err) {
@@ -301,6 +399,62 @@ export function renderAdmin(container, { profile }) {
     }
 
     contentSlot.appendChild(listCard);
+
+    // Separate Removed players list: Restore & Delete forever ONLY (no Set password!)
+    const removedCard = el("section", { class: "card stack-sm" }, el("h2", { text: `Removed (${removedPlayers.length})` }));
+    if (removedPlayers.length === 0) {
+      removedCard.appendChild(emptyState("No removed players."));
+    } else {
+      const rList = el("div", { class: "list" });
+      for (const p of removedPlayers) {
+        rList.appendChild(
+          el(
+            "div",
+            { class: "list-item" },
+            el(
+              "div",
+              { class: "list-item-main" },
+              el(
+                "div",
+                { class: "row" },
+                el("a", { href: `#/player/${p.id}`, class: "game-link-title", text: p.display_name }),
+                el("span", { class: "badge badge-danger", text: "Removed" }),
+              ),
+              el("span", { class: "small dim", text: `@${p.username}` }),
+            ),
+            el(
+              "div",
+              { class: "row" },
+              el("button", {
+                type: "button",
+                class: "btn btn-sm btn-primary",
+                text: "Restore",
+                onClick: async () => {
+                  setMsg("");
+                  try {
+                    await adminAction({ action: "restore", player_id: p.id });
+                    setMsg(`${p.display_name} has been restored.`, "info");
+                    await refreshAll();
+                    renderPlayersTab();
+                  } catch (err) {
+                    setMsg(err.message || "Could not restore player.", "error");
+                  }
+                },
+              }),
+              el("button", {
+                type: "button",
+                class: "btn btn-sm btn-danger",
+                text: "Delete forever",
+                onClick: () => openDeleteForeverModal(p),
+              }),
+            ),
+          ),
+        );
+      }
+      removedCard.appendChild(rList);
+    }
+
+    contentSlot.appendChild(removedCard);
   }
 
   function openEditGameModal(game) {
@@ -1122,21 +1276,42 @@ export function renderAdmin(container, { profile }) {
       const list = el("div", { class: "list" });
       for (const r of reports) {
         const nextStatus = r.status === "open" ? "fixed" : "open";
+        const detailLines = String(r.details || "").split("\n").filter((x) => x.trim());
+        const detailsBox = el("div", { class: "report-details-box stack-sm", style: "gap: 0.25rem;" });
+        for (const line of detailLines) {
+          const colonIdx = line.indexOf(":");
+          if (colonIdx > 0 && colonIdx < 28) {
+            detailsBox.appendChild(
+              el(
+                "div",
+                { class: "small" },
+                el("strong", { text: `${line.slice(0, colonIdx + 1)} ` }),
+                el("span", { class: "muted", text: line.slice(colonIdx + 1).trim() }),
+              ),
+            );
+          } else {
+            detailsBox.appendChild(el("div", { class: "small muted", text: line }));
+          }
+        }
         list.appendChild(
           el(
             "div",
-            { class: "list-item", style: "flex-direction: column; align-items: stretch; gap: 0.4rem;" },
+            { class: "list-item report-card" },
             el(
               "div",
-              { class: "row-between" },
-              el("strong", { text: `#${r.id}: ${r.summary}` }),
+              { class: "row-between", style: "align-items: flex-start;" },
+              el("strong", { class: "report-title", text: `#${r.id} · ${r.summary}` }),
               el("span", { class: r.status === "fixed" ? "badge badge-cyan" : "badge", text: r.status }),
             ),
-            el("div", { class: "small muted", style: "white-space: pre-wrap;", text: r.details }),
-            el("div", {
-              class: "small dim",
-              text: `${r.sender_label} · ${r.page || "#/"} · ${r.device_type || "?"}/${r.browser_type || "?"} · ${formatDate(r.created_at)}`,
-            }),
+            detailsBox,
+            el(
+              "div",
+              { class: "report-meta small dim" },
+              el("span", { text: r.sender_label || "Visitor" }),
+              el("span", { text: `Page: ${r.page || "#/"}` }),
+              el("span", { text: `${r.device_type || "?"} / ${r.browser_type || "?"}` }),
+              el("span", { text: formatDate(r.created_at) }),
+            ),
             el(
               "div",
               { class: "row" },
@@ -1184,11 +1359,187 @@ export function renderAdmin(container, { profile }) {
     contentSlot.appendChild(card);
   }
 
+  let actDays = 30;
+  let actEvent = "";
+  let actActor = "all";
+
+  function csvCell(v) {
+    const s = String(v ?? "");
+    if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    return s;
+  }
+
+  async function renderActivityTab() {
+    clear(contentSlot);
+    contentSlot.appendChild(loadingState("Loading activity..."));
+    let data = null;
+    try {
+      data = await activityAction(
+        {
+          action: "admin_summary",
+          days: actDays,
+          event_type: actEvent || null,
+          actor: actActor,
+        },
+        { requireAuth: true },
+      );
+    } catch (err) {
+      clear(contentSlot);
+      contentSlot.appendChild(alertBox(err.message || "Could not load activity.", "error"));
+      return;
+    }
+    if (disposed) return;
+
+    const rangeSel = el(
+      "select",
+      { class: "select", style: "width: auto;" },
+      ...[7, 30, 90].map((d) => el("option", { value: String(d), text: `Last ${d} days`, selected: actDays === d })),
+    );
+    rangeSel.addEventListener("change", () => {
+      actDays = Number(rangeSel.value);
+      renderActivityTab();
+    });
+
+    const eventSel = el(
+      "select",
+      { class: "select", style: "width: auto;" },
+      el("option", { value: "", text: "All events", selected: !actEvent }),
+      ...["visit", "page_view", "click", "game_start", "game_end", "login"].map((ev) =>
+        el("option", { value: ev, text: ev.replace("_", " "), selected: actEvent === ev }),
+      ),
+    );
+    eventSel.addEventListener("change", () => {
+      actEvent = eventSel.value;
+      renderActivityTab();
+    });
+
+    const actorSel = el(
+      "select",
+      { class: "select", style: "width: auto;" },
+      el("option", { value: "all", text: "Everyone", selected: actActor === "all" }),
+      el("option", { value: "visitor", text: "Visitors", selected: actActor === "visitor" }),
+      el("option", { value: "member", text: "Members", selected: actActor === "member" }),
+    );
+    actorSel.addEventListener("change", () => {
+      actActor = actorSel.value;
+      renderActivityTab();
+    });
+
+    const exportBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm",
+      text: "Export CSV",
+      onClick: async () => {
+        try {
+          const res = await activityAction(
+            { action: "admin_export_csv", days: actDays, event_type: actEvent || null, actor: actActor },
+            { requireAuth: true },
+          );
+          const rows = res?.rows || [];
+          const header = ["time", "event_type", "actor", "page", "target", "device", "browser", "screen"];
+          const lines = [
+            header.join(","),
+            ...rows.map((r) =>
+              [r.created_at, r.event_type, r.actor_label, r.page, r.target, r.device_type, r.browser_type, r.screen_size]
+                .map(csvCell)
+                .join(","),
+            ),
+          ];
+          downloadFile(`activity-${actDays}d.csv`, lines.join("\n"), "text/csv;charset=utf-8");
+        } catch (err) {
+          setMsg(err.message || "CSV export failed.", "error");
+        }
+      },
+    });
+
+    const topCard = el(
+      "section",
+      { class: "card stack-sm" },
+      el("div", { class: "row-between" }, el("h2", { text: "Activity" }), exportBtn),
+      el("div", { class: "row" }, rangeSel, eventSel, actorSel),
+      el(
+        "div",
+        { class: "stats-grid" },
+        el("div", { class: "stat-box" }, el("div", { class: "stat-value", text: String(data.total_events || 0) }), el("div", { class: "stat-label", text: "Events" })),
+        el("div", { class: "stat-box" }, el("div", { class: "stat-value", text: String(data.active_players || 0) }), el("div", { class: "stat-label", text: "Active members" })),
+        el("div", { class: "stat-box" }, el("div", { class: "stat-value", text: String((data.daily_visits || []).reduce((s, d) => s + d.count, 0)) }), el("div", { class: "stat-label", text: "Visits/logins" })),
+      ),
+      el("div", { class: "small dim", text: "No passwords, typed text, chat contents, raw IPs, or URL tokens are stored. Older than 90 days is deleted automatically." }),
+    );
+
+    const makeBreakdownCard = (title, items, labelKey) => {
+      const card = el("section", { class: "card stack-sm" }, el("h3", { text: title }));
+      if (!items || items.length === 0) {
+        card.appendChild(emptyState("No data yet."));
+      } else {
+        const list = el("div", { class: "list" });
+        for (const it of items) {
+          list.appendChild(
+            el(
+              "div",
+              { class: "list-item", style: "padding: 0.4rem 0.65rem;" },
+              el("span", { class: "small", text: it[labelKey] }),
+              el("span", { class: "badge badge-cyan", text: String(it.count) }),
+            ),
+          );
+        }
+        card.appendChild(list);
+      }
+      return card;
+    };
+
+    const recentCard = el("section", { class: "card stack-sm" }, el("h3", { text: "Recent events" }));
+    const recent = data.recent_events || [];
+    if (recent.length === 0) {
+      recentCard.appendChild(emptyState("No events recorded yet."));
+    } else {
+      const tbody = el("tbody");
+      for (const r of recent) {
+        tbody.appendChild(
+          el(
+            "tr",
+            {},
+            el("td", { class: "small dim", text: String(r.created_at || "").replace("T", " ").slice(0, 16) }),
+            el("td", { class: "small", text: r.actor_label || "Visitor" }),
+            el("td", {}, el("span", { class: "badge", text: r.event_type })),
+            el("td", { class: "small", text: r.page || "#/" }),
+            el("td", { class: "small muted", text: r.target || "–" }),
+            el("td", { class: "small dim", text: `${r.device_type || "?"}/${r.browser_type || "?"}` }),
+          ),
+        );
+      }
+      recentCard.appendChild(
+        el(
+          "div",
+          { class: "table-wrap" },
+          el(
+            "table",
+            {},
+            el(
+              "thead",
+              {},
+              el("tr", {}, el("th", { text: "Time" }), el("th", { text: "Who" }), el("th", { text: "Event" }), el("th", { text: "Page" }), el("th", { text: "Target" }), el("th", { text: "Device" })),
+            ),
+            tbody,
+          ),
+        ),
+      );
+    }
+
+    clear(contentSlot);
+    contentSlot.appendChild(topCard);
+    contentSlot.appendChild(makeBreakdownCard("Daily visits", data.daily_visits, "date"));
+    contentSlot.appendChild(makeBreakdownCard("Popular pages", data.popular_pages, "page"));
+    contentSlot.appendChild(makeBreakdownCard("Devices", data.devices, "device"));
+    contentSlot.appendChild(recentCard);
+  }
+
   function renderTabContent() {
     if (activeTab !== "create") disposeCreateBoard();
     if (activeTab === "players") renderPlayersTab();
     else if (activeTab === "games") renderGamesTab();
     else if (activeTab === "reports") renderReportsTab();
+    else if (activeTab === "activity") renderActivityTab();
     else renderCreateGameTab();
   }
 

@@ -155,6 +155,10 @@ export function helpAction(payload, { requireAuth = false } = {}) {
   return callFunction("help", payload, { requireAuth });
 }
 
+export function activityAction(payload, { requireAuth = false } = {}) {
+  return callFunction("activity", payload, { requireAuth });
+}
+
 // ---------------- Wave 4: Saved coach chats & My Coach cache ----------------
 
 export async function listCoachConversations() {

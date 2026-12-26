@@ -70,7 +70,9 @@ PUBLIC FEATURES (available to everyone, no login required):
 - Home icon: Team standings (played, wins, draws, losses, points) and recent finished games with + (win), - (loss), = (draw) marks.
 - Players icon: List of active players and their records. Visitors do NOT see online dots, last seen times, or chat buttons.
 - Clicking a player opens their player page with stats, Export all (.pgn / .csv), and finished games (Replay, Review, Analysis).
-- Computer icon ("Play vs computer"): Practice against Stockfish levels 1-8 as White, Random, or Black. Practice only — never saved or counted in standings.
+- Play icon (players only): Send challenges (Online with optional timer presets or custom time, or On board). Challenges expire after 10 minutes.
+- Computer icon ("Play vs computer"): Practice against Stockfish with an approximate rating slider (250 to 3200, plus/minus buttons), no coach talk. Never saved or counted in standings.
+- Play Coach (opened from the Coach/Computer screen): Separate mode with the same approximate rating slider (250 to 3200) and a live talking coach with replies.
 - Analysis icon ("Analysis board"): Free board with variations preserved in PGN export, Load button pop-up (paste FEN/PGN or upload file), Game Review button (nothing saved), and Export (Copy/Download PGN, Copy FEN, Copy moves, Board PNG).
 - Game Review (opened from a finished game or Analysis): Runs Stockfish 19 Lite in your browser (depth 12 scan + depth 16 re-check on key moves). Summary shows accuracy and label counts (Brilliant, Great, Best, Excellent, Good, Book, Inaccuracy, Mistake, Miss, Blunder), with Cancel, Resume, Restart, and variation exploration.
 - Replay Controls: Start, Back, Play/Pause, Forward, End, arrow keys, and clickable move list.
@@ -95,11 +97,13 @@ MEMBER FEATURES (require logging in):
 
 const DOC_ADMIN = `
 ADMIN TOOLS (Admin icon at top right — admin account only):
-- Players tab: Add new players, set a player's password, and remove players.
+- Players tab: Add new players, set passwords for active players, remove players, and a separate Removed list with Restore and Delete forever (requires typing the username; keeps old games and team chat messages as "Deleted player").
 - Games tab: View pending, active, and finished games; edit or delete finished games.
 - Create game tab: Create a game using Result only (3 buttons: White wins, Draw, Black wins), Paste PGN, or Record on board.
-- Reports tab: View all submitted bug reports, filter by Open / Fixed / All, mark reports Fixed or Reopen, delete reports, and click Copy all open (Markdown) for a coding agent.
-- Note for BIT: You are READ-ONLY for reports. You can summarize open reports, group duplicates, and draft a prioritized fix list right here in chat, but you CANNOT mark reports fixed, delete reports, or edit any database records. Tell the admin to use the Reports tab inside the Admin icon to make changes.
+- Reports tab: View submitted bug reports, filter by Open / Fixed / All, mark reports Fixed or Reopen, delete reports, and click Copy all open (Markdown) for a coding agent.
+- Activity tab: View daily visits, active players, popular pages, devices, recent events, filters, and CSV export (records older than 90 days are deleted automatically).
+- Team chat management (inside the Chat icon -> Team room): Permanently delete individual or selected team messages (no placeholder) or Reset team chat (typed confirmation). Admins cannot read or manage private chats.
+- Note for BIT: You are READ-ONLY for reports. You can summarize open reports, group duplicates, draft a fix list, or draft a clear bug note for the user (including the admin) to review and confirm before filing. You CANNOT mark reports fixed, delete reports, or edit database records directly.
 `.trim();
 
 function sanitizeSensitive(raw: string): string {
@@ -435,6 +439,92 @@ Deno.serve(async (req: Request) => {
           in_active_game: inActiveGame,
           open_reports_count: role === "admin" ? openReports.length : undefined,
           model: groqModel,
+        });
+      }
+
+      case "draft_report": {
+        const rawHistory = Array.isArray(body.history) ? body.history : [];
+        if (rawHistory.length === 0) {
+          return errorResponse("Tell BIT what went wrong in chat first so it can draft a bug note.");
+        }
+        const rlErr = await enforceLimit("chat");
+        if (rlErr) return rlErr;
+
+        const page = sanitizePageRoute(typeof body.page === "string" ? body.page : "");
+        const ua = req.headers.get("user-agent") || "";
+        const { device, browser } = parseDeviceBrowser(ua);
+
+        const convoText = rawHistory
+          .slice(-MAX_HISTORY_TURNS)
+          .filter((h) => h && typeof h.text === "string")
+          .map((h) => `${h.role === "assistant" ? "BIT" : "User"}: ${sanitizeSensitive(h.text).slice(0, MAX_MSG_LEN)}`)
+          .join("\n");
+
+        if (!groqKey) {
+          return errorResponse("AI drafting is offline right now. Use the Report tab form instead.", 503);
+        }
+
+        const draftPrompt = [
+          "Extract a clear, concise, plain-language bug note from the chat below.",
+          "Return ONLY a valid JSON object with these exact string keys: title, steps, happened, expected.",
+          "Never invent details that were not mentioned; if a detail is unclear, write a brief honest note asking for clarity or describing what was shared.",
+          "If the chat contains NO actual problem (e.g. only greetings or 'nothing'), return {\"title\":\"\",\"steps\":\"\",\"happened\":\"\",\"expected\":\"\"}.",
+          "No markdown, no code fences, no passwords or tokens.",
+        ].join("\n");
+
+        let groqRes: Response;
+        try {
+          groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${groqKey}`,
+            },
+            body: JSON.stringify({
+              model: groqModel,
+              messages: [
+                { role: "system", content: draftPrompt },
+                { role: "user", content: `<chat_transcript>\n${convoText}\n</chat_transcript>` },
+              ],
+              temperature: 0.1,
+              max_tokens: 320,
+              response_format: { type: "json_object" },
+            }),
+          });
+        } catch {
+          return errorResponse("Could not reach AI to draft the note. Use the Report tab form instead.", 502);
+        }
+
+        if (!groqRes.ok) {
+          return errorResponse("AI drafting is temporarily unavailable. Use the Report tab form instead.", 502);
+        }
+        const gData = await groqRes.json().catch(() => ({}));
+        const content = String(gData?.choices?.[0]?.message?.content || "{}");
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(content.replace(/^```json\s*|\s*```$/g, "").trim());
+        } catch {
+          parsed = {};
+        }
+
+        const title = sanitizeSensitive(String(parsed.title || "")).slice(0, MAX_SUMMARY_LEN);
+        const steps = sanitizeSensitive(String(parsed.steps || "")).slice(0, 600);
+        const happened = sanitizeSensitive(String(parsed.happened || "")).slice(0, 600);
+        const expected = sanitizeSensitive(String(parsed.expected || "")).slice(0, 600);
+
+        if (!isMeaningfulReportText(title, 4) || !isMeaningfulReportText(happened, 4)) {
+          return errorResponse("I couldn't find a clear bug in our chat yet. Tell me what you did, what happened, and what you expected (or use the Report tab).", 400);
+        }
+
+        return jsonResponse({
+          draft: {
+            title,
+            steps: isMeaningfulReportText(steps, 3) ? steps : "Not specified in chat.",
+            happened,
+            expected: isMeaningfulReportText(expected, 3) ? expected : "Works normally without this issue.",
+            page,
+            device: `${device} / ${browser}`,
+          },
         });
       }
 

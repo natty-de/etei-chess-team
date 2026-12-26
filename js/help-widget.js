@@ -2,13 +2,19 @@ import { alertBox, clear, el } from "./dom.js";
 import { createNavIcon } from "./icons.js";
 import { helpAction } from "./supabase.js";
 
-// Floating BIT Help Assistant widget shown on every page for EVERYONE (including visitors).
-// - Original theme-aware BIT icon (replaces "?").
+// Floating BIT Help Assistant widget:
+// - Original theme-aware BIT icon.
+// - Draggable, clamped inside viewport, position remembered across reloads, tap opens it.
+// - Hidden on live game, vs computer, play coach, analysis, review, and chat screens.
+// - Drafts a clear plain-language bug note from chat -> confirm before filing (works for admin too).
+// - Readable layout in "My reports".
 // - Clears chat history and report draft on login, logout, or account switch.
-// - Role-aware (role verified on the server: visitor / player / admin).
 // - Plain Report form works even if Groq is down or out of quota.
-// - Rejects empty or meaningless filler reports like "nothing".
-// - Zero innerHTML anywhere (strictly textContent / DOM nodes).
+// - Rejects empty/filler reports like "nothing".
+// - Zero innerHTML anywhere.
+
+const POS_KEY = "etei_bit_pos_v1";
+const MARGIN = 10;
 
 const FILLER_PHRASES = new Set([
   "nothing", "none", "no", "nope", "nah", "na", "n a", "nil", "null", "void",
@@ -42,24 +48,51 @@ function profileKey(profile) {
   return `${profile.id}:${profile.role || "player"}`;
 }
 
+function renderFormattedDetails(detailsText) {
+  const wrap = el("div", { class: "report-details-box stack-sm", style: "gap: 0.22rem;" });
+  const lines = String(detailsText || "").split("\n").filter((x) => x.trim());
+  for (const line of lines) {
+    const colonIdx = line.indexOf(":");
+    if (colonIdx > 0 && colonIdx < 28) {
+      wrap.appendChild(
+        el(
+          "div",
+          { class: "small" },
+          el("strong", { text: `${line.slice(0, colonIdx + 1)} ` }),
+          el("span", { class: "muted", text: line.slice(colonIdx + 1).trim() }),
+        ),
+      );
+    } else {
+      wrap.appendChild(el("div", { class: "small muted", text: line }));
+    }
+  }
+  return wrap;
+}
+
 export function createHelpWidget({ getProfile }) {
   let open = false;
+  let visible = true;
   let activeTab = "ask"; // 'ask' | 'report' | 'mine'
   let history = []; // [{ role: 'user' | 'assistant', text }]
   let sending = false;
-  let pendingReportConfirm = null;
+  let drafting = false;
+  let pendingReportConfirm = null; // { summary, details, page, device? }
   let draft = { summary: "", did: "", happened: "", expected: "" };
   let lastAccountKey = profileKey(getProfile());
 
-  const roleBadge = el("span", { class: "badge badge-cyan small", text: "Visitor", style: "font-size: 0.68rem; padding: 0.1rem 0.42rem;" });
+  const roleBadge = el("span", {
+    class: "badge badge-cyan small",
+    text: "Visitor",
+    style: "font-size: 0.68rem; padding: 0.1rem 0.42rem;",
+  });
 
   const fab = el(
     "button",
     {
       type: "button",
       class: "help-fab",
-      "aria-label": "Open BIT help assistant",
-      title: "BIT",
+      "aria-label": "Open BIT help assistant (drag to move)",
+      title: "BIT (tap to open, drag to move)",
       "aria-expanded": "false",
     },
     createNavIcon("bit", 24),
@@ -104,6 +137,88 @@ export function createHelpWidget({ getProfile }) {
   panel.appendChild(tabsRow);
   panel.appendChild(bodySlot);
 
+  const root = el("div", { class: "help-widget-root" }, panel, fab);
+
+  // ---------------- Draggable position (remembered & clamped) ----------------
+  let savedPos = null; // { right, bottom }
+  try {
+    const raw = window.localStorage.getItem(POS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (Number.isFinite(p?.right) && Number.isFinite(p?.bottom)) savedPos = p;
+    }
+  } catch {}
+
+  function clampAndApplyPosition() {
+    const fabW = fab.offsetWidth || 44;
+    const fabH = fab.offsetHeight || 44;
+    const maxRight = Math.max(MARGIN, window.innerWidth - fabW - MARGIN);
+    const maxBottom = Math.max(MARGIN, window.innerHeight - fabH - MARGIN);
+    if (!savedPos) {
+      root.style.right = "";
+      root.style.bottom = "";
+      root.classList.remove("align-left");
+      return;
+    }
+    const right = Math.max(MARGIN, Math.min(maxRight, Math.round(savedPos.right)));
+    const bottom = Math.max(MARGIN, Math.min(maxBottom, Math.round(savedPos.bottom)));
+    savedPos = { right, bottom };
+    root.style.right = `${right}px`;
+    root.style.bottom = `${bottom}px`;
+    root.classList.toggle("align-left", right > window.innerWidth / 2);
+  }
+
+  let dragState = null;
+  let suppressNextClick = false;
+
+  fab.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;
+    const rect = root.getBoundingClientRect();
+    dragState = {
+      id: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origRight: window.innerWidth - rect.right,
+      origBottom: window.innerHeight - rect.bottom,
+      moved: false,
+    };
+    try { fab.setPointerCapture(e.pointerId); } catch {}
+  });
+
+  fab.addEventListener("pointermove", (e) => {
+    if (!dragState || e.pointerId !== dragState.id) return;
+    const dx = e.clientX - dragState.startX;
+    const dy = e.clientY - dragState.startY;
+    if (!dragState.moved && Math.hypot(dx, dy) >= 6) {
+      dragState.moved = true;
+      fab.classList.add("dragging");
+    }
+    if (dragState.moved) {
+      savedPos = {
+        right: dragState.origRight - dx,
+        bottom: dragState.origBottom - dy,
+      };
+      clampAndApplyPosition();
+    }
+  });
+
+  function endDrag(e) {
+    if (!dragState || e.pointerId !== dragState.id) return;
+    const wasMoved = dragState.moved;
+    dragState = null;
+    fab.classList.remove("dragging");
+    if (wasMoved) {
+      suppressNextClick = true;
+      clampAndApplyPosition();
+      try { window.localStorage.setItem(POS_KEY, JSON.stringify(savedPos)); } catch {}
+    }
+  }
+
+  fab.addEventListener("pointerup", endDrag);
+  fab.addEventListener("pointercancel", endDrag);
+  window.addEventListener("resize", clampAndApplyPosition);
+
+  // ---------------- Role / account lifecycle ----------------
   function updateRoleBadge() {
     const prof = getProfile();
     if (prof && prof.active && prof.role === "admin") roleBadge.textContent = "Admin";
@@ -114,6 +229,7 @@ export function createHelpWidget({ getProfile }) {
   function resetState() {
     history = [];
     sending = false;
+    drafting = false;
     pendingReportConfirm = null;
     draft = { summary: "", did: "", happened: "", expected: "" };
     activeTab = "ask";
@@ -136,15 +252,22 @@ export function createHelpWidget({ getProfile }) {
     }
   }
 
+  function setVisible(show) {
+    visible = Boolean(show);
+    root.hidden = !visible;
+    if (!visible && open) close();
+    if (visible) requestAnimationFrame(clampAndApplyPosition);
+  }
+
   function greetingForRole() {
     const prof = getProfile();
     if (prof && prof.active && prof.role === "admin") {
-      return "Hey! I'm BIT. I can chat, explain any admin tool, summarize open reports, group duplicates, or draft a fix list.";
+      return "Hey! I'm BIT. I can chat, explain admin tools, summarize open reports, group duplicates, draft a fix list, or draft a bug note to confirm and file.";
     }
     if (prof && prof.active) {
-      return "Hey! I'm BIT. Ask how any feature works, chat for a second, or switch to Report to flag a bug.";
+      return "Hey! I'm BIT. Ask how any feature works, chat casually, or tell me about a bug and tap Draft bug note.";
     }
-    return "Hey! I'm BIT. Ask about public pages, how to log in, or just say hi — or switch to Report to flag an issue.";
+    return "Hey! I'm BIT. Ask about public pages, how to log in, or just say hi. Found a bug? Describe it here or use the Report tab.";
   }
 
   function renderTabs() {
@@ -181,10 +304,54 @@ export function createHelpWidget({ getProfile }) {
       type: "text",
       class: "input small",
       maxlength: "600",
-      placeholder: "Chat with BIT or ask for help...",
+      placeholder: "Chat with BIT or describe a bug...",
       "aria-label": "Message BIT",
     });
     const sendBtn = el("button", { type: "submit", class: "btn btn-sm btn-primary", text: "Send" });
+
+    const draftNoteBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm",
+      text: "Draft bug note from chat",
+      disabled: history.filter((h) => h.role === "user").length === 0,
+      onClick: async () => {
+        if (drafting || history.length === 0) return;
+        clear(errSlot);
+        drafting = true;
+        draftNoteBtn.disabled = true;
+        draftNoteBtn.textContent = "Drafting...";
+        try {
+          const prof = getProfile();
+          const res = await helpAction(
+            { action: "draft_report", history: history.slice(-12), page: safeCurrentRoute() },
+            { requireAuth: Boolean(prof && prof.active) },
+          );
+          const d = res?.draft;
+          if (!d) throw new Error("Could not draft bug note.");
+          pendingReportConfirm = {
+            summary: d.title,
+            details: `Steps: ${d.steps}\nWhat happened: ${d.happened}\nWhat I expected: ${d.expected}`,
+            page: d.page || safeCurrentRoute(),
+            device: d.device || "",
+          };
+          draft = {
+            summary: d.title,
+            did: d.steps,
+            happened: d.happened,
+            expected: d.expected,
+          };
+          activeTab = "report";
+          renderTabs();
+          renderBody();
+        } catch (err) {
+          errSlot.appendChild(alertBox(err.message || "Could not draft a bug note. Try the Report tab.", "error"));
+        } finally {
+          drafting = false;
+          draftNoteBtn.textContent = "Draft bug note from chat";
+          draftNoteBtn.disabled = history.filter((h) => h.role === "user").length === 0;
+        }
+      },
+    });
 
     function drawLog() {
       clear(msgLog);
@@ -206,6 +373,7 @@ export function createHelpWidget({ getProfile }) {
         }
       }
       msgLog.scrollTop = msgLog.scrollHeight;
+      draftNoteBtn.disabled = drafting || history.filter((h) => h.role === "user").length === 0;
     }
 
     const form = el(
@@ -247,79 +415,53 @@ export function createHelpWidget({ getProfile }) {
       sendBtn,
     );
 
-    const switchReportBtn = el("button", {
-      type: "button",
-      class: "btn btn-sm btn-ghost",
-      text: "Report a problem instead",
-      onClick: () => {
-        activeTab = "report";
-        renderTabs();
-        renderBody();
-      },
-    });
+    const actionsRow = el(
+      "div",
+      { class: "row", style: "gap: 0.35rem;" },
+      draftNoteBtn,
+      el("button", {
+        type: "button",
+        class: "btn btn-sm btn-ghost",
+        text: "Manual report",
+        onClick: () => {
+          activeTab = "report";
+          renderTabs();
+          renderBody();
+        },
+      }),
+    );
 
     bodySlot.appendChild(msgLog);
     bodySlot.appendChild(errSlot);
     bodySlot.appendChild(form);
-    bodySlot.appendChild(switchReportBtn);
+    bodySlot.appendChild(actionsRow);
     drawLog();
   }
 
   function renderReportTab() {
     clear(bodySlot);
     const errSlot = el("div");
-    const summaryInput = el("input", {
-      type: "text",
-      class: "input small",
-      maxlength: "160",
-      required: true,
-      value: draft.summary,
-      placeholder: "Short summary (e.g. Save button stuck)",
-    });
-    const didInput = el("textarea", {
-      class: "textarea small",
-      rows: "2",
-      maxlength: "600",
-      required: true,
-      placeholder: "What did you do?",
-    });
-    didInput.value = draft.did;
-    const happenedInput = el("textarea", {
-      class: "textarea small",
-      rows: "2",
-      maxlength: "600",
-      required: true,
-      placeholder: "What happened?",
-    });
-    happenedInput.value = draft.happened;
-    const expectedInput = el("textarea", {
-      class: "textarea small",
-      rows: "2",
-      maxlength: "600",
-      required: true,
-      placeholder: "What did you expect?",
-    });
-    expectedInput.value = draft.expected;
-
-    summaryInput.addEventListener("input", () => { draft.summary = summaryInput.value; });
-    didInput.addEventListener("input", () => { draft.did = didInput.value; });
-    happenedInput.addEventListener("input", () => { draft.happened = happenedInput.value; });
-    expectedInput.addEventListener("input", () => { draft.expected = expectedInput.value; });
 
     if (pendingReportConfirm) {
       const confirmCard = el(
         "div",
         { class: "help-summary-box stack-sm" },
-        el("strong", { text: "Review your report" }),
-        el("div", { class: "small", text: `Summary: ${pendingReportConfirm.summary}` }),
-        el("div", { class: "small muted", style: "white-space: pre-wrap;", text: pendingReportConfirm.details }),
-        el("div", { class: "small dim", text: `Page: ${pendingReportConfirm.page}` }),
-        el("div", { class: "small dim", text: "Never include passwords or reset tokens." }),
+        el("strong", { text: "Confirm bug note" }),
+        el("div", { class: "small", style: "font-weight: 600;", text: pendingReportConfirm.summary }),
+        renderFormattedDetails(pendingReportConfirm.details),
+        el("div", {
+          class: "small dim",
+          text: [
+            `Page: ${pendingReportConfirm.page}`,
+            pendingReportConfirm.device ? `Device: ${pendingReportConfirm.device}` : "",
+          ].filter(Boolean).join(" · "),
+        }),
+        el("div", { class: "small dim", text: "Nothing is saved until you tap Confirm & Send report." }),
       );
       const sendBtn = el("button", {
         type: "button",
         class: "btn btn-sm btn-primary",
-        text: "Send report",
+        text: "Confirm & Send report",
         onClick: async () => {
           sendBtn.disabled = true;
           clear(errSlot);
@@ -337,7 +479,7 @@ export function createHelpWidget({ getProfile }) {
             pendingReportConfirm = null;
             draft = { summary: "", did: "", happened: "", expected: "" };
             clear(bodySlot);
-            bodySlot.appendChild(alertBox("Report sent! Thanks for letting us know.", "info"));
+            bodySlot.appendChild(alertBox("Report filed! Thanks for helping improve the site.", "info"));
             bodySlot.appendChild(
               el("button", {
                 type: "button",
@@ -366,6 +508,44 @@ export function createHelpWidget({ getProfile }) {
       bodySlot.appendChild(el("div", { class: "row" }, sendBtn, editBtn));
       return;
     }
+
+    const summaryInput = el("input", {
+      type: "text",
+      class: "input small",
+      maxlength: "160",
+      required: true,
+      value: draft.summary,
+      placeholder: "Short title (e.g. Save button stuck)",
+    });
+    const didInput = el("textarea", {
+      class: "textarea small",
+      rows: "2",
+      maxlength: "600",
+      required: true,
+      placeholder: "Steps / what did you do?",
+    });
+    didInput.value = draft.did;
+    const happenedInput = el("textarea", {
+      class: "textarea small",
+      rows: "2",
+      maxlength: "600",
+      required: true,
+      placeholder: "What happened?",
+    });
+    happenedInput.value = draft.happened;
+    const expectedInput = el("textarea", {
+      class: "textarea small",
+      rows: "2",
+      maxlength: "600",
+      required: true,
+      placeholder: "What did you expect?",
+    });
+    expectedInput.value = draft.expected;
+
+    summaryInput.addEventListener("input", () => { draft.summary = summaryInput.value; });
+    didInput.addEventListener("input", () => { draft.did = didInput.value; });
+    happenedInput.addEventListener("input", () => { draft.happened = happenedInput.value; });
+    expectedInput.addEventListener("input", () => { draft.expected = expectedInput.value; });
 
     const form = el(
       "form",
@@ -408,7 +588,7 @@ export function createHelpWidget({ getProfile }) {
       didInput,
       happenedInput,
       expectedInput,
-      el("button", { type: "submit", class: "btn btn-sm btn-primary", text: "Review summary" }),
+      el("button", { type: "submit", class: "btn btn-sm btn-primary", text: "Review bug note" }),
     );
     bodySlot.appendChild(form);
   }
@@ -424,22 +604,29 @@ export function createHelpWidget({ getProfile }) {
         bodySlot.appendChild(el("div", { class: "small muted", text: "You haven't sent any reports yet." }));
         return;
       }
-      const wrap = el("div", { class: "stack-sm", style: "max-height: 280px; overflow-y: auto;" });
+      const wrap = el("div", { class: "stack-sm", style: "max-height: 300px; overflow-y: auto;" });
       for (const r of list) {
         wrap.appendChild(
           el(
             "div",
-            { class: "help-summary-box stack-sm", style: "gap: 0.2rem;" },
+            { class: "help-summary-box report-card stack-sm", style: "gap: 0.3rem;" },
             el(
               "div",
-              { class: "row-between" },
-              el("strong", { class: "small", text: r.summary }),
+              { class: "row-between", style: "align-items: flex-start;" },
+              el("strong", { class: "small report-title", text: r.summary }),
               el("span", {
                 class: r.status === "fixed" ? "badge badge-cyan" : "badge",
                 text: r.status,
               }),
             ),
-            el("div", { class: "small dim", text: `${r.page || "Home"} · ${new Date(r.created_at).toLocaleDateString()}` }),
+            r.details ? renderFormattedDetails(r.details) : null,
+            el(
+              "div",
+              { class: "report-meta small dim" },
+              el("span", { text: `Page: ${r.page || "Home"}` }),
+              r.device_type ? el("span", { text: `${r.device_type}/${r.browser_type || "?"}` }) : null,
+              el("span", { text: new Date(r.created_at).toLocaleDateString() }),
+            ),
           ),
         );
       }
@@ -461,6 +648,10 @@ export function createHelpWidget({ getProfile }) {
   }
 
   function openPanel() {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
     syncAccount(getProfile());
     if (open) {
       close();
@@ -485,11 +676,11 @@ export function createHelpWidget({ getProfile }) {
   fab.addEventListener("click", openPanel);
   updateRoleBadge();
 
-  const root = el("div", { class: "help-widget-root" }, panel, fab);
   return {
     element: root,
     close,
     reset: resetState,
     syncAccount,
+    setVisible,
   };
 }

@@ -148,7 +148,7 @@ export async function renderPlayer(container, playerId, { profile: viewerProfile
       for (const g of games) {
         const isWhite = g.white_id === profile.id;
         const oppId = isWhite ? g.black_id : g.white_id;
-        const oppName = profiles.get(oppId)?.display_name || "Unknown";
+        const oppName = oppId ? (profiles.get(oppId)?.display_name || "Deleted player") : "Deleted player";
         const colorText = isWhite ? "White" : "Black";
         let outcome = "draw";
         if (g.result === "1-0") outcome = isWhite ? "win" : "loss";

@@ -195,11 +195,24 @@ Deno.serve(async (req: Request) => {
 
         const { data: existing } = await admin
           .from("profiles")
-          .select("id")
+          .select("id, username, display_name, role, active")
           .eq("username", username)
           .maybeSingle();
 
         if (existing) {
+          if (!existing.active && existing.role === "player") {
+            return jsonResponse(
+              {
+                error: "That username belongs to a removed player.",
+                removed_player: {
+                  id: existing.id,
+                  username: existing.username,
+                  display_name: existing.display_name,
+                },
+              },
+              409,
+            );
+          }
           return errorResponse("That username is already taken.", 409);
         }
 
@@ -280,6 +293,109 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ removed: true, player_id: playerId });
       }
 
+      case "restore": {
+        const playerId = typeof body.player_id === "string" ? body.player_id.trim() : "";
+        if (!UUID_RE.test(playerId)) return errorResponse("Invalid player ID.");
+
+        const { data: target, error: targetError } = await admin
+          .from("profiles")
+          .select("id, role, active, display_name")
+          .eq("id", playerId)
+          .maybeSingle();
+
+        if (targetError || !target) return errorResponse("Player not found.", 404);
+        if (target.role !== "player") return errorResponse("Only player accounts can be restored here.", 400);
+        if (target.active) return errorResponse("This player is already active.", 409);
+
+        const { error: updErr } = await admin
+          .from("profiles")
+          .update({ active: true })
+          .eq("id", playerId);
+        if (updErr) return errorResponse("Could not restore player.", 500);
+
+        const { error: unbanErr } = await admin.auth.admin.updateUserById(playerId, { ban_duration: "none" });
+        if (unbanErr) return errorResponse("Profile restored, but could not re-enable login.", 500);
+
+        return jsonResponse({ restored: true, player_id: playerId });
+      }
+
+      case "delete_forever": {
+        const playerId = typeof body.player_id === "string" ? body.player_id.trim() : "";
+        const confirmUsername = typeof body.confirm_username === "string"
+          ? body.confirm_username.trim().toLowerCase()
+          : "";
+        if (!UUID_RE.test(playerId)) return errorResponse("Invalid player ID.");
+        if (playerId === caller.id) {
+          return errorResponse("You cannot delete your own admin account.", 400);
+        }
+
+        const { data: target, error: targetError } = await admin
+          .from("profiles")
+          .select("id, username, role, active, display_name")
+          .eq("id", playerId)
+          .maybeSingle();
+
+        if (targetError || !target) return errorResponse("Player not found.", 404);
+        if (target.role !== "player") return errorResponse("Only player accounts can be deleted here.", 400);
+        if (target.active) {
+          return errorResponse("Remove the player first before deleting forever.", 409);
+        }
+        if (confirmUsername !== target.username.toLowerCase()) {
+          return errorResponse(`Confirmation username does not match "${target.username}".`, 400);
+        }
+
+        // Anonymize non-cascading usage / report / activity labels before deleting user.
+        // Games (white_id/black_id/challenger_id) and chat_messages (sender_id) use ON DELETE SET NULL
+        // so opponents' games, standings, and team chat history stay intact as "Deleted player".
+        await Promise.all([
+          admin.from("help_reports").update({ sender_label: "Deleted player" }).eq("user_id", playerId),
+          admin.from("activity_logs").update({ actor_label: "Deleted player" }).eq("user_id", playerId),
+          admin.from("help_rate_limits").delete().eq("actor_key", `user:${playerId}`),
+          admin.from("activity_rate_limits").delete().eq("actor_key", `user:${playerId}`),
+        ]);
+
+        // Cancel any lingering non-finished games referencing this player (should already be cancelled on remove).
+        await admin
+          .from("games")
+          .update({
+            status: "cancelled",
+            end_reason: "player_deleted",
+            draw_offer_by: null,
+            abort_request_by: null,
+            turn_started_at: null,
+            finished_at: new Date().toISOString(),
+          })
+          .in("status", ["invited", "active", "awaiting_confirmation"])
+          .or(`white_id.eq.${playerId},black_id.eq.${playerId}`);
+
+        // Explicit cleanup of dependent rows (also cascade on profiles delete, done explicitly for safety).
+        await Promise.all([
+          admin.from("recovery_emails").delete().eq("user_id", playerId),
+          admin.from("password_reset_tokens").delete().eq("user_id", playerId),
+          admin.from("user_preferences").delete().eq("user_id", playerId),
+          admin.from("coach_usage").delete().eq("user_id", playerId),
+          admin.from("coach_messages").delete().eq("user_id", playerId),
+          admin.from("coach_conversations").delete().eq("user_id", playerId),
+          admin.from("coach_game_comments").delete().eq("user_id", playerId),
+          admin.from("player_analysis_profiles").delete().eq("user_id", playerId),
+          admin.from("analyzed_games").delete().eq("user_id", playerId),
+          admin.from("player_presence").delete().eq("user_id", playerId),
+          admin.from("chat_reads").delete().eq("user_id", playerId),
+          admin.from("chat_blocks").delete().or(`blocker_id.eq.${playerId},blocked_id.eq.${playerId}`),
+        ]);
+
+        // Delete auth user (cascades profiles, freeing username + email while preserving games & chat_messages with NULL FKs).
+        const { error: delAuthErr } = await admin.auth.admin.deleteUser(playerId);
+        if (delAuthErr) {
+          return errorResponse(delAuthErr.message || "Could not permanently delete login account.", 500);
+        }
+
+        // Ensure profile row is gone even if cascade didn't fire.
+        await admin.from("profiles").delete().eq("id", playerId);
+
+        return jsonResponse({ deleted_forever: true, player_id: playerId, username: target.username });
+      }
+
       case "reset_player_password": {
         const playerId = typeof body.player_id === "string" ? body.player_id.trim() : "";
         const password = typeof body.password === "string" ? body.password : "";
@@ -296,6 +412,9 @@ Deno.serve(async (req: Request) => {
 
         if (!target || target.role !== "player") {
           return errorResponse("Player not found.", 404);
+        }
+        if (!target.active) {
+          return errorResponse("Restore this player before changing their password.", 409);
         }
 
         const { error } = await admin.auth.admin.updateUserById(playerId, { password });

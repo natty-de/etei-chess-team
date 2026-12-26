@@ -18,8 +18,10 @@ import {
   fetchStandings,
 } from "../supabase.js";
 
-export async function renderHome(container) {
+export async function renderHome(container, { profile = null } = {}) {
   clear(container);
+
+  const isPlayer = Boolean(profile && profile.active && profile.role === "player");
 
   const root = el("div", { class: "stack" });
   container.appendChild(root);
@@ -42,6 +44,7 @@ export async function renderHome(container) {
         "div",
         { class: "row" },
         el("a", { href: "#/computer", class: "btn btn-sm", text: "vs Computer" }),
+        isPlayer ? el("a", { href: "#/play-coach", class: "btn btn-sm", text: "Play Coach" }) : null,
         el("a", { href: "#/analysis", class: "btn btn-sm btn-ghost", text: "Analysis" }),
       ),
     ),
@@ -150,8 +153,8 @@ export async function renderHome(container) {
     } else {
       const list = el("div", { class: "list" });
       for (const g of games) {
-        const whiteName = profiles.get(g.white_id)?.display_name || "Unknown";
-        const blackName = profiles.get(g.black_id)?.display_name || "Unknown";
+        const whiteName = g.white_id ? (profiles.get(g.white_id)?.display_name || "Deleted player") : "Deleted player";
+        const blackName = g.black_id ? (profiles.get(g.black_id)?.display_name || "Deleted player") : "Deleted player";
         const whiteOutcome = g.result === "1-0" ? "win" : g.result === "0-1" ? "loss" : "draw";
         const blackOutcome = g.result === "0-1" ? "win" : g.result === "1-0" ? "loss" : "draw";
         const tc = formatTimeControl(g.time_initial_ms, g.time_increment_ms);

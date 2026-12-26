@@ -18,6 +18,7 @@ import {
   classifyMove,
   createEmptyLabelCounts,
   createStockfish,
+  estimateGameRating,
   explainMoveLabel,
   formatScore,
   getCachedReview,
@@ -46,7 +47,21 @@ export function setPendingComputerReview(data) {
   pendingComputerReview = data;
 }
 
-function buildSummaryCard({ whiteName, blackName, whiteAcc, blackAcc, whiteCounts, blackCounts, partialNote = "" }) {
+function buildSummaryCard({
+  whiteName,
+  blackName,
+  whiteAcc,
+  blackAcc,
+  whiteGameRating,
+  blackGameRating,
+  whiteCounts,
+  blackCounts,
+  partialNote = "",
+}) {
+  const formatEst = (est) => {
+    if (!est || est.notEnough) return "Not enough moves";
+    return `~${est.rating}`;
+  };
   const rows = REVIEW_LABELS.map((label) =>
     el(
       "tr",
@@ -74,14 +89,28 @@ function buildSummaryCard({ whiteName, blackName, whiteAcc, blackAcc, whiteCount
         { class: "accuracy-card" },
         el("span", { class: "small", text: `${whiteName} (W)` }),
         el("span", { class: "accuracy-num", text: whiteAcc !== null ? `${whiteAcc}%` : "–" }),
+        el("span", {
+          class: "small muted",
+          style: "margin-top: 0.25rem;",
+          text: `Est. rating: ${formatEst(whiteGameRating)}`,
+        }),
       ),
       el(
         "div",
         { class: "accuracy-card" },
         el("span", { class: "small", text: `${blackName} (B)` }),
         el("span", { class: "accuracy-num", text: blackAcc !== null ? `${blackAcc}%` : "–" }),
+        el("span", {
+          class: "small muted",
+          style: "margin-top: 0.25rem;",
+          text: `Est. rating: ${formatEst(blackGameRating)}`,
+        }),
       ),
     ),
+    el("div", {
+      class: "small dim",
+      text: "Game rating is estimated from accuracy, move quality, and opponent strength (when known). Short games show \"Not enough moves\".",
+    }),
     el(
       "div",
       { class: "table-wrap" },
@@ -175,6 +204,8 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
     let game = null;
     let whiteName = "White";
     let blackName = "Black";
+    let whiteKnownRating = null;
+    let blackKnownRating = null;
     let backHref = "#/";
     let backText = "Back to home";
 
@@ -199,6 +230,8 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       };
       whiteName = pendingComputerReview.whiteName || "White";
       blackName = pendingComputerReview.blackName || "Black";
+      whiteKnownRating = Number.isFinite(Number(pendingComputerReview.whiteRating)) ? Number(pendingComputerReview.whiteRating) : null;
+      blackKnownRating = Number.isFinite(Number(pendingComputerReview.blackRating)) ? Number(pendingComputerReview.blackRating) : null;
       backHref = pendingComputerReview.backHref || "#/computer";
       backText = pendingComputerReview.backText || "Play vs computer";
     } else {
@@ -219,8 +252,8 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       }
       const profiles = await fetchProfilesByIds([game.white_id, game.black_id]);
       if (disposed) return;
-      whiteName = profiles.get(game.white_id)?.display_name || "White";
-      blackName = profiles.get(game.black_id)?.display_name || "Black";
+      whiteName = game.white_id ? (profiles.get(game.white_id)?.display_name || "Deleted player") : "Deleted player";
+      blackName = game.black_id ? (profiles.get(game.black_id)?.display_name || "Deleted player") : "Deleted player";
       backHref = `#/game/${game.id}`;
       backText = "Back to game";
     }
@@ -354,9 +387,30 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       const avg = (arr) =>
         arr.length ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 10) / 10 : null;
 
+      const whiteAcc = avg(wAcc);
+      const blackAcc = avg(bAcc);
+      const wScore = game.result === "1-0" ? 1 : game.result === "0-1" ? 0 : game.result === "1/2-1/2" ? 0.5 : null;
+      const bScore = game.result === "0-1" ? 1 : game.result === "1-0" ? 0 : game.result === "1/2-1/2" ? 0.5 : null;
+      const whiteGameRating = estimateGameRating({
+        accuracy: whiteAcc,
+        counts: whiteCounts,
+        nonBookMoves: wAcc.length,
+        opponentRating: blackKnownRating,
+        score: wScore,
+      });
+      const blackGameRating = estimateGameRating({
+        accuracy: blackAcc,
+        counts: blackCounts,
+        nonBookMoves: bAcc.length,
+        opponentRating: whiteKnownRating,
+        score: bScore,
+      });
+
       return {
-        whiteAcc: avg(wAcc),
-        blackAcc: avg(bAcc),
+        whiteAcc,
+        blackAcc,
+        whiteGameRating,
+        blackGameRating,
         whiteCounts,
         blackCounts,
       };
@@ -540,7 +594,7 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       const partialNote = isPartial
         ? `Partial summary — only ${analyzedMoves} of ${totalMoves} moves were analyzed. Click Resume to finish or Restart to re-run.`
         : "";
-      const key = `${analysisStatus}|${analyzedMoves}|${stats.whiteAcc}|${stats.blackAcc}|${JSON.stringify(stats.whiteCounts)}|${JSON.stringify(stats.blackCounts)}`;
+      const key = `${analysisStatus}|${analyzedMoves}|${stats.whiteAcc}|${stats.blackAcc}|${stats.whiteGameRating?.rating}|${stats.blackGameRating?.rating}|${JSON.stringify(stats.whiteCounts)}|${JSON.stringify(stats.blackCounts)}`;
       if (key === lastSummaryKey) return;
       lastSummaryKey = key;
       clear(summarySlot);
@@ -550,6 +604,8 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
           blackName,
           whiteAcc: stats.whiteAcc,
           blackAcc: stats.blackAcc,
+          whiteGameRating: stats.whiteGameRating,
+          blackGameRating: stats.blackGameRating,
           whiteCounts: stats.whiteCounts,
           blackCounts: stats.blackCounts,
           partialNote,

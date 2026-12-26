@@ -383,10 +383,226 @@ export function winLossToAccuracy(winChanceLoss) {
   return Math.max(0, Math.min(100, raw));
 }
 
+export const MIN_MOVES_FOR_GAME_RATING = 6;
+
+/**
+ * Deterministic estimated "game rating" for one player in Game Review.
+ * Combines:
+ *  - accuracy (0..100) from non-book moves,
+ *  - move quality counts (Brilliant/Great bonus, Blunder/Mistake/Miss penalty),
+ *  - opponent strength (optional, modest anchor when known).
+ * Returns { rating: null, notEnough: true } when the player has fewer than 6 non-book moves.
+ * Always produces the exact same number for the same review data (zero randomness).
+ */
+export function estimateGameRating({
+  accuracy,
+  counts = {},
+  nonBookMoves = null,
+  opponentRating = null,
+  score = null, // 1 = win, 0.5 = draw, 0 = loss
+}) {
+  const inferredMoves = nonBookMoves !== null
+    ? Number(nonBookMoves)
+    : Object.entries(counts)
+      .filter(([k]) => k !== "Book")
+      .reduce((s, [, v]) => s + Number(v || 0), 0);
+
+  if (
+    accuracy === null ||
+    accuracy === undefined ||
+    !Number.isFinite(Number(accuracy)) ||
+    inferredMoves < MIN_MOVES_FOR_GAME_RATING
+  ) {
+    return { rating: null, notEnough: true, moves: inferredMoves };
+  }
+
+  const acc = Math.max(0, Math.min(100, Number(accuracy)));
+  // Calibrated to this app's winLossToAccuracy() distribution (checked on real Stockfish games).
+  const anchors = [
+    [0, 200],
+    [55, 350],
+    [70, 600],
+    [80, 900],
+    [86, 1250],
+    [90, 1600],
+    [94, 2100],
+    [97, 2550],
+    [99, 2850],
+    [100, 3000],
+  ];
+  let base = 1000;
+  for (let i = 1; i < anchors.length; i++) {
+    const [a0, r0] = anchors[i - 1];
+    const [a1, r1] = anchors[i];
+    if (acc <= a1) {
+      const t = (acc - a0) / Math.max(0.0001, a1 - a0);
+      base = r0 + t * (r1 - r0);
+      break;
+    }
+  }
+
+  // Move quality adjustment (per non-book move, capped ±240)
+  const brilliant = Number(counts.Brilliant || 0);
+  const great = Number(counts.Great || 0);
+  const blunder = Number(counts.Blunder || 0);
+  const mistake = Number(counts.Mistake || 0);
+  const miss = Number(counts.Miss || 0);
+  const qualityRate = (brilliant * 1.4 + great * 0.7 - blunder * 2.0 - mistake * 0.9 - miss * 0.6) / inferredMoves;
+  const qualityAdj = Math.max(-240, Math.min(240, qualityRate * 420));
+
+  let est = base + qualityAdj;
+
+  // Opponent-strength & result anchor when opponent's rating is known (chess performance rating).
+  if (Number.isFinite(Number(opponentRating)) && Number(opponentRating) >= 200) {
+    const opp = Math.max(200, Math.min(3200, Number(opponentRating)));
+    const resultAdj = score === 1 ? 180 : score === 0 ? -180 : 0;
+    const perfAnchor = opp + resultAdj;
+    est = est * 0.65 + perfAnchor * 0.35;
+  }
+
+  const rounded = Math.max(200, Math.min(3000, Math.round(est / 50) * 50));
+  return { rating: rounded, notEnough: false, moves: inferredMoves };
+}
+
 export function createEmptyLabelCounts() {
   const counts = {};
   for (const label of REVIEW_LABELS) counts[label] = 0;
   return counts;
+}
+
+export const MIN_RATING = 250;
+export const MAX_RATING = 3200;
+export const RATING_STEP = 50;
+
+export function clampRating(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 1000;
+  return Math.max(MIN_RATING, Math.min(MAX_RATING, Math.round(n / RATING_STEP) * RATING_STEP));
+}
+
+/**
+ * Maps an approximate rating (250–3200) to Stockfish UCI parameters plus human-like
+ * move-selection settings for ratings below Stockfish's native UCI_Elo minimum (~1320).
+ */
+export function ratingToConfig(rating) {
+  const r = clampRating(rating);
+  if (r >= 3150) {
+    return { rating: r, useUciElo: false, uciElo: null, skillLevel: 20, depth: 14, movetime: 1200, multiPv: 1, humanize: false };
+  }
+  if (r >= 1350) {
+    const depth = r < 1700 ? 9 : r < 2200 ? 11 : 13;
+    const movetime = r < 1700 ? 450 : r < 2200 ? 700 : 950;
+    return {
+      rating: r,
+      useUciElo: true,
+      uciElo: Math.max(1320, Math.min(3190, r)),
+      skillLevel: null,
+      depth,
+      movetime,
+      multiPv: 1,
+      humanize: false,
+    };
+  }
+  // Sub-1320: MultiPV + modest depth + human-like Boltzmann/slip model (NOT random nonsense)
+  const depth = r < 550 ? 2 : r < 850 ? 3 : r < 1150 ? 5 : 6;
+  const movetime = r < 550 ? 150 : r < 850 ? 220 : r < 1150 ? 300 : 380;
+  const multiPv = r < 600 ? 5 : r < 1000 ? 4 : 3;
+  // Probability of making a human-like non-best move & softmax temperature (centipawns)
+  const t = (1350 - r) / (1350 - 250); // 1.0 at 250, 0.0 at 1350
+  const blunderRate = Math.min(0.62, 0.14 + t * 0.48);
+  const temperature = 45 + t * 310;
+  return {
+    rating: r,
+    useUciElo: false,
+    uciElo: null,
+    skillLevel: Math.round((r - 250) / 110),
+    depth,
+    movetime,
+    multiPv,
+    humanize: true,
+    blunderRate,
+    temperature,
+    maxDropCp: Math.round(140 + t * 650),
+  };
+}
+
+function scoreToMoverCp(score, sideToMove) {
+  if (!score) return 0;
+  const flip = sideToMove === "w" ? 1 : -1;
+  if (score.type === "mate") {
+    const val = score.value === 0
+      ? (score.winner === sideToMove ? 10000 : -10000)
+      : score.value * flip > 0 ? 9000 - Math.min(20, Math.abs(score.value)) * 50 : -9000 + Math.min(20, Math.abs(score.value)) * 50;
+    return val;
+  }
+  return score.value * flip;
+}
+
+/**
+ * Picks a human-like move from Stockfish MultiPV lines for sub-1320 ratings.
+ * Prefers plausible mistakes (recaptures, developing moves, slightly inaccurate lines)
+ * over absurd random moves.
+ */
+export function chooseHumanLikeMove(fen, analysis, rating, rng = Math.random) {
+  const cfg = ratingToConfig(rating);
+  if (!cfg.humanize) return analysis?.bestMove || null;
+
+  const sideToMove = fen.split(" ")[1] === "b" ? "b" : "w";
+  const lines = Array.isArray(analysis?.lines) && analysis.lines.length > 0
+    ? analysis.lines.filter((l) => l && l.move)
+    : (analysis?.bestMove ? [{ move: analysis.bestMove, score: analysis.score }] : []);
+
+  if (lines.length === 0) return analysis?.bestMove || null;
+  if (lines.length === 1) return lines[0].move;
+
+  const scored = lines
+    .map((l) => ({ move: l.move, cp: scoreToMoverCp(l.score, sideToMove) }))
+    .sort((a, b) => b.cp - a.cp);
+
+  const bestCp = scored[0].cp;
+
+  // For very low ratings (< 650), occasionally pick a plausible legal move (prefer captures/checks/pawn pushes)
+  if (cfg.rating < 650 && rng() < (650 - cfg.rating) / 1000) {
+    try {
+      const c = new Chess(fen);
+      const legal = c.moves({ verbose: true });
+      if (legal.length > 1) {
+        const weighted = legal.map((m) => {
+          let w = 1;
+          if (m.flags.includes("c") || m.flags.includes("e")) w += 3.2; // captures feel human
+          if (m.san.includes("+")) w += 2.0; // checks feel tempting
+          if (m.piece === "p") w += 1.4; // pawn pushes
+          if (m.piece === "n" || m.piece === "b") w += 1.2; // minor pieces
+          if (m.piece === "k") w = 0.25; // avoid random king walks
+          return { uci: `${m.from}${m.to}${m.promotion || ""}`, w };
+        });
+        const total = weighted.reduce((s, x) => s + x.w, 0);
+        let pick = rng() * total;
+        for (const x of weighted) {
+          pick -= x.w;
+          if (pick <= 0) return x.uci;
+        }
+      }
+    } catch {
+      // fall through to MultiPV sampling
+    }
+  }
+
+  // Otherwise choose from MultiPV candidates using a Boltzmann weighting by cp loss
+  if (rng() >= cfg.blunderRate) return scored[0].move;
+
+  const candidates = scored.filter((s) => bestCp - s.cp <= cfg.maxDropCp);
+  const pool = candidates.length >= 2 ? candidates : scored.slice(0, Math.min(2, scored.length));
+  const weights = pool.map((s) => Math.exp(-Math.max(0, bestCp - s.cp) / cfg.temperature));
+  const totalW = weights.reduce((a, b) => a + b, 0);
+  if (totalW <= 0) return scored[0].move;
+
+  let r = rng() * totalW;
+  for (let i = 0; i < pool.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return pool[i].move;
+  }
+  return pool[pool.length - 1].move;
 }
 
 export function createStockfish() {
@@ -450,6 +666,8 @@ export function createStockfish() {
       depth = REVIEW_SCAN_DEPTH,
       movetime = null,
       skillLevel = null,
+      uciLimitStrength = false,
+      uciElo = null,
       multiPv = 1,
       minDisplayDepth = 8,
       clearState = false,
@@ -459,7 +677,7 @@ export function createStockfish() {
     const terminal = evaluateTerminalPosition(fen);
     if (terminal) return terminal;
 
-    const canCache = skillLevel === null && movetime === null;
+    const canCache = skillLevel === null && !uciLimitStrength && movetime === null;
     const cacheKey = `${fen}|d${depth}|p${multiPv}`;
     if (canCache && positionCache.has(cacheKey)) {
       return positionCache.get(cacheKey);
@@ -476,8 +694,14 @@ export function createStockfish() {
     if (clearState) {
       send("ucinewgame");
     }
-    send(`setoption name MultiPV value ${Math.max(1, Math.min(3, multiPv))}`);
-    send(`setoption name Skill Level value ${skillLevel === null ? 20 : Math.max(0, Math.min(20, skillLevel))}`);
+    send(`setoption name MultiPV value ${Math.max(1, Math.min(5, multiPv))}`);
+    if (uciLimitStrength && Number.isFinite(uciElo)) {
+      send("setoption name UCI_LimitStrength value true");
+      send(`setoption name UCI_Elo value ${Math.max(1320, Math.min(3190, Math.round(uciElo)))}`);
+    } else {
+      send("setoption name UCI_LimitStrength value false");
+      send(`setoption name Skill Level value ${skillLevel === null ? 20 : Math.max(0, Math.min(20, skillLevel))}`);
+    }
     send("isready");
     await waitFor((l) => l === "readyok", 10000);
     if (disposed) return null;
@@ -509,6 +733,11 @@ export function createStockfish() {
       const pv1 = latestByPv.get(1);
       const pv2 = latestByPv.get(2);
 
+      const lines = Array.from(latestByPv.values())
+        .sort((a, b) => a.multipv - b.multipv)
+        .map((l) => ({ move: l.pv?.[0] || null, score: l.score, pv: l.pv ?? [], depth: l.depth }))
+        .filter((l) => l.move);
+
       // Mark completed=true strictly when Stockfish finished searching and returned bestmove
       const result = {
         bestMove: bestMove || pv1?.pv?.[0] || null,
@@ -517,6 +746,7 @@ export function createStockfish() {
         secondScore: pv2?.score ?? null,
         depth: pv1?.depth ?? depth,
         pv: pv1?.pv ?? [],
+        lines,
         terminal: false,
         completed: true,
       };
