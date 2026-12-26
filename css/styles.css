@@ -1904,3 +1904,467 @@ tbody tr:hover {
   position: relative;
   overflow: hidden;
 }
+
+/* ---------------- Version 3 Wave 2: Players & Chat ---------------- */
+
+/* Online / offline status dots (shown to logged-in members only) */
+.status-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.status-dot.online {
+  background: var(--win-color);
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.28);
+}
+
+.status-dot.offline {
+  background: var(--text-dim);
+}
+
+/* Chat nav icon unread count badge */
+.nav-unread-badge {
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  border: 2px solid var(--bg);
+  font-size: 0.65rem;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.chat-unread-pill {
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 0.76rem;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* Phone-keyboard-safe chat room shell (only message list scrolls, never the page!) */
+.chat-shell {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 135px);
+  min-height: 360px;
+  max-height: 760px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.chat-room-header {
+  padding: 0.65rem 0.85rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+}
+
+.chat-messages {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  background: var(--bg-input);
+}
+
+.chat-msg-row {
+  display: flex;
+  width: 100%;
+}
+
+.chat-msg-row.mine {
+  justify-content: flex-end;
+}
+
+.chat-msg-row.theirs {
+  justify-content: flex-start;
+}
+
+.chat-bubble {
+  max-width: min(86%, 460px);
+  padding: 0.48rem 0.68rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.chat-bubble.mine {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-deep);
+}
+
+.chat-bubble-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.74rem;
+}
+
+.chat-sender-name {
+  font-weight: 700;
+  color: var(--cyan-bright);
+}
+
+.chat-bubble-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.93rem;
+  line-height: 1.4;
+}
+
+.chat-bubble-text.deleted {
+  font-style: italic;
+  color: var(--text-dim);
+}
+
+.chat-link {
+  color: var(--cyan-bright);
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.chat-del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.12rem;
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.chat-del-btn:hover {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+}
+
+.chat-composer-wrap {
+  flex-shrink: 0;
+  padding: 0.6rem 0.75rem;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.chat-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.45rem;
+}
+
+.chat-input {
+  min-height: 40px;
+  max-height: 110px;
+  padding: 0.5rem 0.68rem;
+  resize: none;
+}
+
+.chat-send-btn {
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.chat-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-left: auto;
+}
+
+/* ---------------- Version 3 Wave 3: AI Coach & Variations ---------------- */
+
+.coach-panel {
+  border-color: var(--cyan-deep);
+}
+
+.coach-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.coach-chip {
+  padding: 0.32rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.coach-chip:hover {
+  border-color: var(--accent);
+  background: var(--cyan-soft);
+  color: var(--cyan-bright);
+}
+
+.coach-answer {
+  padding: 0.7rem 0.8rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--cyan-deep);
+  background: var(--bg-input);
+}
+
+.coach-answer-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.coach-line-btn {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-deep);
+  color: var(--cyan-bright);
+  font-size: 0.78rem;
+  min-height: 30px;
+  padding: 0.22rem 0.55rem;
+}
+
+.coach-evidence {
+  border-top: 1px solid var(--border);
+  padding-top: 0.45rem;
+}
+
+.variation-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.32rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+
+/* ---------------- Version 3 Wave 4: Coach Speech Bubble & My Coach ---------------- */
+
+.coach-bubble-card {
+  background: var(--bg-card);
+  border: 1px solid var(--cyan-deep);
+  border-radius: var(--radius);
+  padding: 0.75rem 0.85rem;
+}
+
+.coach-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 800;
+  font-size: 0.85rem;
+  flex-shrink: 0;
+}
+
+.coach-speech-bubble {
+  padding: 0.55rem 0.72rem;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent);
+}
+
+.coach-speech-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.weakness-card {
+  padding: 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+/* ---------------- Floating Help Assistant Widget ---------------- */
+
+.help-widget-root {
+  position: fixed;
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.5rem;
+  pointer-events: none;
+}
+
+/* Shift button cleanly above the chat composer so it never covers input or send button on phones */
+body.has-chat-open .help-widget-root {
+  bottom: max(84px, calc(env(safe-area-inset-bottom) + 74px));
+}
+
+.help-fab {
+  pointer-events: auto;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 2px solid var(--cyan-deep);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 1.25rem;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+  opacity: 0.92;
+  transition: transform 120ms ease, opacity 120ms ease;
+}
+
+.help-fab:hover {
+  opacity: 1;
+  transform: translateY(-1px);
+}
+
+.help-panel {
+  pointer-events: auto;
+  width: min(92vw, 330px);
+  max-height: min(72dvh, 460px);
+  background: var(--bg-card);
+  border: 1px solid var(--cyan-deep);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.help-header {
+  padding: 0.6rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.help-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--cyan-bright);
+}
+
+.help-tabs {
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.35rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-input);
+}
+
+.help-tabs button {
+  flex: 1 1 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 0.32rem 0.4rem;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.help-tabs button.active {
+  background: var(--cyan-soft);
+  color: var(--cyan-bright);
+  box-shadow: inset 0 0 0 1px var(--cyan-deep);
+}
+
+.help-body {
+  padding: 0.65rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.help-msg-log {
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.45rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.help-bubble {
+  padding: 0.42rem 0.6rem;
+  border-radius: 10px;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-width: 90%;
+}
+
+.help-bubble.bot {
+  align-self: flex-start;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.help-bubble.me {
+  align-self: flex-end;
+  background: var(--cyan-soft);
+  border: 1px solid var(--cyan-deep);
+}
+
+.help-summary-box {
+  padding: 0.55rem 0.65rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+}
+
+@media (max-width: 480px) {
+  .help-fab {
+    width: 38px;
+    height: 38px;
+    font-size: 1.05rem;
+  }
+}

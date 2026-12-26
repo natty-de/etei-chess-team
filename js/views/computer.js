@@ -1,5 +1,6 @@
 import { createBoard } from "../board.js";
 import { Chess, buildReplaySnapshots, pairMoves } from "../chess-engine.js";
+import { createCoachPanel } from "../coach.js";
 import {
   bestMoveArrow,
   checkEngineLock,
@@ -13,8 +14,11 @@ import { createStockfish, formatScore, scoreToWinChance } from "../engine.js";
 import { buildGamePgn, copyText, downloadFile } from "../export.js";
 import { createGameOptionsMenu, getStoredGameOptions } from "../game-options.js";
 import { showGameOverModal } from "../game-over-modal.js";
+import { loadOpeningsBook, lookupBookMove } from "../openings.js";
 import { playSound } from "../sound.js";
 import { setPendingComputerReview } from "./review.js";
+
+const COACH_MUTE_KEY = "chess_team_computer_coach_muted";
 
 const LEVEL_SETTINGS = {
   1: { skillLevel: 0, depth: 2, movetime: 150, label: "Level 1 (Beginner)" },
@@ -51,8 +55,22 @@ export function renderComputer(container, { profile }) {
   let endText = "";
   let replayPly = null; // null = live latest
   let lastSnapshots = [];
+  let coach = null;
+  let lastOpeningSpoken = "";
+  let prevHumanScore = 50;
+
+  function loadCoachMuted() {
+    try { return window.localStorage.getItem(COACH_MUTE_KEY) === "1"; } catch { return false; }
+  }
+  function saveCoachMuted(val) {
+    try { window.localStorage.setItem(COACH_MUTE_KEY, val ? "1" : "0"); } catch {}
+  }
 
   function disposePlayShell() {
+    if (coach) {
+      coach.destroy();
+      coach = null;
+    }
     if (playShell) {
       if (playShell.replay) playShell.replay.destroy();
       playShell.board.destroy();
@@ -108,6 +126,7 @@ export function renderComputer(container, { profile }) {
     playSound("end");
     const wName = humanColor === "w" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
     const bName = humanColor === "b" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
+    if (coach && !coach.isMuted()) coach.setComment(`${endText} Tap Review game to inspect key moments.`);
     setPendingComputerReview({ pgn: chess.pgn(), result: gameResult || "*", whiteName: wName, blackName: bName });
     showGameOverModal({
       profile,
@@ -394,6 +413,30 @@ export function renderComputer(container, { profile }) {
       },
     });
 
+    loadOpeningsBook().catch(() => {});
+    coach = createCoachPanel({
+      profile,
+      mode: "bubble",
+      title: "Coach",
+      linkHref: "#/computer",
+      showMuteSwitch: true,
+      muted: loadCoachMuted(),
+      onMuteToggle: (m) => saveCoachMuted(m),
+      extraButtons: [{ label: "Hint", question: "What is the best move here? Give a short hint." }],
+      getContext: () => {
+        const snaps = buildReplaySnapshots(chess.pgn());
+        const ply = getActivePly(snaps);
+        const snap = snaps[ply];
+        return {
+          fen: snap?.fen || chess.fen(),
+          beforeFen: ply > 0 ? snaps[ply - 1].fen : null,
+          playedMoveSan: snap?.san || null,
+          moveHistorySan: snaps.slice(1, ply + 1).map((x) => x.san),
+          userColor: humanColor,
+        };
+      },
+    });
+
     const layout = el(
       "div",
       { class: "game-layout has-sidebar" },
@@ -408,6 +451,7 @@ export function renderComputer(container, { profile }) {
       el(
         "div",
         { class: "card stack-sm" },
+        coach.element || null,
         el("div", { class: "row-between" }, levelBadge, el("div", { class: "row" }, flipBtn, optionsMenu.element)),
         statusEl,
         el("div", { class: "row" }, undoBtn, resignBtn, newGameBtn, reviewBtn),
@@ -480,6 +524,24 @@ export function renderComputer(container, { profile }) {
       lastEvalRes = res;
       playShell.evalBar.update(scoreToWinChance(res.score), formatScore(res.score));
       playShell.board.setArrows(opts.bestMoveArrow && res.bestMove ? bestMoveArrow(res.bestMove, "cyan") : []);
+      // Coach speaks ONLY at key moments (opening name, blunder, missed chance, threat), not every move!
+      if (coach && !coach.isMuted() && !gameOver) {
+        const hist = chess.history();
+        const book = lookupBookMove(hist);
+        if (book?.isBook && book.name && book.name !== lastOpeningSpoken) {
+          lastOpeningSpoken = book.name;
+          coach.setComment(`Opening: ${book.name}.`);
+        } else {
+          const curHumanWin = humanColor === "w" ? scoreToWinChance(res.score) : 100 - scoreToWinChance(res.score);
+          const drop = prevHumanScore - curHumanWin;
+          if (drop >= 18) {
+            coach.setComment(`Watch out — evaluation swung sharply (${formatScore(res.score)}). Ask "Why was this bad?" or "What was better?".`);
+          } else if (drop <= -18) {
+            coach.setComment(`Nice chance! Your position jumped to ${formatScore(res.score)}. Ask for a hint if you want.`);
+          }
+          prevHumanScore = curHumanWin;
+        }
+      }
     } catch {
       // ignore cancelled eval
     }

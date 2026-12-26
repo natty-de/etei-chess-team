@@ -20,7 +20,7 @@ import {
   getSupabase,
 } from "../supabase.js";
 
-export function renderPlay(container, { profile }) {
+export function renderPlay(container, { profile, challengePeerId = null }) {
   clear(container);
 
   if (!profile) {
@@ -216,7 +216,9 @@ export function renderPlay(container, { profile }) {
             "select",
             { id: "challenge-opponent", class: "select", required: true },
             el("option", { value: "", text: "Select an opponent..." }),
-            ...opponents.map((p) => el("option", { value: p.id, text: p.display_name })),
+            ...opponents.map((p) =>
+              el("option", { value: p.id, text: p.display_name, selected: Boolean(challengePeerId && p.id === challengePeerId) }),
+            ),
           );
 
           const tcWrap = el(

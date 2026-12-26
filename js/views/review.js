@@ -1,5 +1,7 @@
 import { createBoard } from "../board.js";
+import { buildTemplateMoveComment } from "../chess-explain.js";
 import { Chess, buildReplaySnapshots, computeMaterialFromFen, pairMoves } from "../chess-engine.js";
+import { createCoachPanel } from "../coach.js";
 import {
   bestMoveArrow,
   checkEngineLock,
@@ -30,7 +32,13 @@ import { createGameOptionsMenu, getStoredGameOptions } from "../game-options.js"
 import { loadOpeningsBook, lookupBookMove } from "../openings.js";
 import { createLabelIconSvg } from "../review-icons.js";
 import { playSound } from "../sound.js";
-import { fetchGameById, fetchProfilesByIds } from "../supabase.js";
+import {
+  coachAction,
+  fetchCachedGameComments,
+  fetchGameById,
+  fetchProfilesByIds,
+  saveCachedGameComments,
+} from "../supabase.js";
 
 let pendingComputerReview = null;
 
@@ -117,6 +125,7 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
   let exploreStack = []; // [{ fen, lastMove, san, captured, evalRes, label }]
   let showExplain = false;
   let replay = null;
+  let coach = null;
 
   function onKeyDown(e) {
     if (!stepFn) return;
@@ -136,6 +145,7 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
     cancelled = true;
     exploreRunId++;
     if (replay) replay.destroy();
+    if (coach) coach.destroy();
     document.removeEventListener("keydown", onKeyDown);
     if (reviewEngine) {
       reviewEngine.dispose();
@@ -189,8 +199,8 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       };
       whiteName = pendingComputerReview.whiteName || "White";
       blackName = pendingComputerReview.blackName || "Black";
-      backHref = "#/computer";
-      backText = "Play vs computer";
+      backHref = pendingComputerReview.backHref || "#/computer";
+      backText = pendingComputerReview.backText || "Play vs computer";
     } else {
       const idNum = Number(gameId);
       game = Number.isInteger(idNum) && idNum > 0 ? await fetchGameById(idNum) : null;
@@ -228,6 +238,7 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
 
     let positionEvals = cachedReview ? cachedReview.positionEvals.slice() : new Array(totalPositions).fill(null);
     let moveReviews = cachedReview ? cachedReview.moveReviews.slice() : new Array(totalPositions).fill(null);
+    let batchCoachComments = {}; // { summary, comments: { [ply]: string } }
     let verifiedSet = new Set();
     let analysisStatus = cachedReview ? "complete" : "idle"; // 'idle' | 'running' | 'stopped' | 'complete' | 'error'
     let opts = getStoredGameOptions("engine");
@@ -654,61 +665,33 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
 
       updateSummary();
 
+      // Coach speech bubble at the top replaces the old "Why?" button & bottom panel!
       clear(detailSlot);
-      if (revNow) {
-        detailSlot.appendChild(
-          el(
-            "button",
-            {
-              type: "button",
-              class: "review-detail-btn",
-              "aria-expanded": String(showExplain),
-              onClick: () => {
-                showExplain = !showExplain;
-                updateUi();
-              },
-            },
-            el(
-              "span",
-              { class: "row" },
-              createLabelIconSvg(revNow.label, 22),
-              el("strong", { text: snap.san }),
-              el("span", { class: `review-badge review-${revNow.label}`, text: revNow.label }),
-            ),
-            el("span", { class: "small dim", text: showExplain ? "Hide why" : "Why?" }),
-          ),
-        );
-        if (showExplain) {
-          const lineText = revNow.bestLineSan?.length
-            ? revNow.bestLineSan.join(" ")
-            : revNow.bestMoveSan || revNow.bestMove || "–";
-          detailSlot.appendChild(
-            el(
-              "div",
-              { class: "review-explain-card stack-sm", style: "gap: 0.3rem; margin-top: 0.3rem;" },
-              revNow.reason ? el("div", { text: revNow.reason }) : null,
-              revNow.evalBeforeStr || revNow.evalAfterStr
-                ? el("div", {
-                  class: "small muted",
-                  text: `Eval: ${revNow.evalBeforeStr || "?"} → ${revNow.evalAfterStr || "?"}`,
-                })
-                : null,
-              revNow.bestMoveSan || revNow.bestMove
-                ? el("div", {
-                  class: "small muted",
-                  text: `Best move: ${revNow.bestMoveSan || revNow.bestMove}`,
-                })
-                : null,
-              revNow.bestLineSan?.length
-                ? el("div", { class: "small dim", text: `Line: ${lineText}` })
-                : null,
-            ),
-          );
+      if (coach && !exploring) {
+        if (activePly === 0) {
+          const openingSum = batchCoachComments?.summary
+            || "Game loaded. Step through the moves or ask me anything about this game.";
+          coach.setComment(openingSum);
+        } else if (revNow) {
+          const keyComment = batchCoachComments?.comments?.[String(activePly)];
+          const text = keyComment || buildTemplateMoveComment({
+            san: snap.san,
+            label: revNow.label,
+            evalBefore: revNow.evalBeforeStr,
+            evalAfter: revNow.evalAfterStr,
+            bestMoveSan: revNow.bestMoveSan,
+            openingName: revNow.openingName,
+          });
+          coach.setComment(`${snap.san} (${revNow.label}): ${text}`);
+        } else {
+          coach.setComment(`${snap.san} — analyzing this move...`);
         }
-      } else if (exploring) {
-        detailSlot.appendChild(el("div", { class: "small dim", text: "Analyzing tried move..." }));
-      } else if (curEval?.bestMove) {
-        detailSlot.appendChild(el("div", { class: "small dim", text: `Best move: ${curEval.bestMove}` }));
+      } else if (exploring && coach) {
+        coach.setComment(
+          revNow
+            ? `Exploring ${snap.san} (${revNow.label}). ${revNow.reason || ""}`
+            : `Exploring ${snap.san} — analyzing...`,
+        );
       }
 
       clear(movesSlot);
@@ -761,6 +744,58 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       },
     });
 
+    coach = createCoachPanel({
+      profile,
+      mode: "bubble",
+      title: "Coach",
+      linkHref: isComputer ? "#/computer/review" : `#/game/${game.id}/review`,
+      getContext: () => {
+        const expEntry = exploring && exploreStack.length > 0 ? exploreStack[exploreStack.length - 1] : null;
+        const snap = expEntry || snapshots[activePly];
+        const prevEval = expEntry ? expEntry.beforeEval : (activePly > 0 ? positionEvals[activePly - 1] : null);
+        const curEval = expEntry ? expEntry.evalRes : positionEvals[activePly];
+        const revNow = expEntry
+          ? (expEntry.meta || null)
+          : (activePly > 0 ? moveReviews[activePly] : null);
+        return {
+          fen: snap.fen,
+          beforeFen: expEntry ? expEntry.beforeFen : (activePly > 0 ? snapshots[activePly - 1].fen : null),
+          playedMoveSan: snap.san || null,
+          moveHistorySan: sanHistory.slice(0, activePly),
+          moveLabel: revNow?.label || null,
+          evalBefore: prevEval ? formatScore(prevEval.score) : null,
+          evalAfter: curEval ? formatScore(curEval.score) : null,
+        };
+      },
+      onShowLine: (line) => {
+        if (!line?.fen || !Array.isArray(line.sanMoves) || line.sanMoves.length === 0) return;
+        const c = new Chess();
+        try {
+          c.load(line.fen);
+        } catch {
+          return;
+        }
+        exploring = true;
+        exploreStack = [];
+        for (const san of line.sanMoves) {
+          const mv = c.move(san);
+          if (!mv) break;
+          exploreStack.push({
+            fen: c.fen(),
+            lastMove: { from: mv.from, to: mv.to },
+            san: mv.san,
+            moverColor: mv.color,
+            captured: { byWhite: [], byBlack: [], advantage: computeMaterialFromFen(c.fen()).advantage },
+            beforeFen: null,
+            beforeEval: null,
+            evalRes: null,
+            label: null,
+          });
+        }
+        updateUi();
+      },
+    });
+
     const layout = el(
       "div",
       { class: "game-layout has-sidebar" },
@@ -768,6 +803,7 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       el(
         "div",
         { class: "card stack-sm" },
+        coach.element || null,
         el(
           "div",
           { class: "row-between" },
@@ -799,6 +835,48 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
 
     clear(container);
     container.appendChild(el("div", { class: "stack" }, summarySlot, progressBox, layout));
+
+    async function loadOrGenerateBatchComments() {
+      if (!profile || !profile.active) return;
+      try {
+        const cached = await fetchCachedGameComments(reviewCacheKey);
+        if (cached && !disposed) {
+          batchCoachComments = cached;
+          updateUi();
+          return;
+        }
+        const keyMoments = [];
+        let firstOpening = "";
+        for (let i = 1; i < totalPositions; i++) {
+          const r = moveReviews[i];
+          if (!r) continue;
+          if (!firstOpening && r.openingName) firstOpening = r.openingName;
+          if (["Brilliant", "Great", "Mistake", "Miss", "Blunder"].includes(r.label)) {
+            keyMoments.push({
+              ply: i,
+              san: snapshots[i].san,
+              label: r.label,
+              evalBefore: r.evalBeforeStr,
+              evalAfter: r.evalAfterStr,
+              bestMove: r.bestMoveSan || r.bestMove || "",
+            });
+          }
+        }
+        const res = await coachAction({
+          action: "batch_review",
+          openingName: firstOpening,
+          result: game.result || "*",
+          moments: keyMoments,
+        });
+        if (!disposed && res && !res.fallback) {
+          batchCoachComments = { summary: res.summary || "", comments: res.comments || {} };
+          saveCachedGameComments(reviewCacheKey, batchCoachComments).catch(() => {});
+          updateUi();
+        }
+      } catch {
+        // Silently fall back to template comments built from engine facts
+      }
+    }
     syncProgressButtons();
     updateUi();
 
@@ -958,6 +1036,7 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
           progressText.textContent = `Review complete in ${elapsedSec}s! Move any piece to explore.`;
           syncProgressButtons();
           updateSummary();
+          loadOrGenerateBatchComments();
         }
       } catch (err) {
         if (!disposed && !cancelled) {
@@ -974,7 +1053,10 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       }
     }
 
-    if (cachedReview) return;
+    if (cachedReview) {
+      loadOrGenerateBatchComments();
+      return;
+    }
     runReviewAnalysis({ reset: false });
   })();
 

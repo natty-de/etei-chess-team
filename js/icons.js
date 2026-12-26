@@ -82,6 +82,43 @@ const ICON_PATHS = {
     { tag: "rect", attrs: { x: "6", y: "5", width: "4.5", height: "14", rx: "1", fill: "currentColor", stroke: "none" } },
     { tag: "rect", attrs: { x: "13.5", y: "5", width: "4.5", height: "14", rx: "1", fill: "currentColor", stroke: "none" } },
   ],
+  players: [
+    { tag: "circle", attrs: { cx: "9", cy: "8", r: "3.3" } },
+    { tag: "path", attrs: { d: "M3 19.5c0-3.2 2.7-5.5 6-5.5s6 2.3 6 5.5" } },
+    { tag: "circle", attrs: { cx: "16.8", cy: "9.2", r: "2.5" } },
+    { tag: "path", attrs: { d: "M15.8 14.3c2.8.3 5.2 2.2 5.2 5.2" } },
+  ],
+  chat: [
+    { tag: "path", attrs: { d: "M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4v-4H6.5A2.5 2.5 0 0 1 4 13.5v-8z" } },
+  ],
+  send: [
+    { tag: "line", attrs: { x1: "22", y1: "2", x2: "11", y2: "13" } },
+    { tag: "polygon", attrs: { points: "22 2 15 22 11 13 2 9 22 2" } },
+  ],
+  trash: [
+    { tag: "polyline", attrs: { points: "3 6 5 6 21 6" } },
+    { tag: "path", attrs: { d: "M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" } },
+    { tag: "path", attrs: { d: "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" } },
+  ],
+  edit: [
+    { tag: "path", attrs: { d: "M12 20h9" } },
+    { tag: "path", attrs: { d: "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" } },
+  ],
+  coach: [
+    { tag: "path", attrs: { d: "M12 3a6 6 0 0 0-3.8 10.6c.7.6 1.1 1.4 1.2 2.4h5.2c.1-1 .5-1.8 1.2-2.4A6 6 0 0 0 12 3z" } },
+    { tag: "line", attrs: { x1: "9.5", y1: "19", x2: "14.5", y2: "19" } },
+    { tag: "line", attrs: { x1: "10.5", y1: "22", x2: "13.5", y2: "22" } },
+  ],
+  // Original BIT assistant emblem: friendly pixel-spark bot badge
+  bit: [
+    { tag: "line", attrs: { x1: "12", y1: "2.8", x2: "12", y2: "5.5" } },
+    { tag: "rect", attrs: { x: "10.6", y: "1.6", width: "2.8", height: "2.8", rx: "0.7", fill: "currentColor", stroke: "none" } },
+    { tag: "rect", attrs: { x: "4", y: "6", width: "16", height: "11.5", rx: "4.2" } },
+    { tag: "path", attrs: { d: "M8.5 17.5L6.5 21l4.6-3.5" } },
+    { tag: "rect", attrs: { x: "8.2", y: "10.2", width: "2.2", height: "2.8", rx: "0.9", fill: "currentColor", stroke: "none" } },
+    { tag: "rect", attrs: { x: "13.6", y: "10.2", width: "2.2", height: "2.8", rx: "0.9", fill: "currentColor", stroke: "none" } },
+    { tag: "path", attrs: { d: "M10.4 14.7c1 .7 2.2.7 3.2 0" } },
+  ],
 };
 
 export function createNavIcon(name, size = 20) {

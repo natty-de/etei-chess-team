@@ -1,20 +1,26 @@
 import { createChallengeNotifier } from "./challenge-notifier.js";
+import { createChatNotifier } from "./chat-notifier.js";
 import { CONFIG, isConfigured } from "./config.js";
 import { clear, el } from "./dom.js";
 import { createNavIcon } from "./icons.js";
+import { createHelpWidget } from "./help-widget.js";
 import { createBrandMark } from "./pieces.js";
+import { createPresenceManager } from "./presence.js";
 import { setMuted } from "./sound.js";
 import { fetchMyPreferences, fetchMyProfile, getSupabase, signOut } from "./supabase.js";
 import { applyTheme, loadLocalPrefs, normalizePrefs, saveLocalPrefs } from "./theme.js";
 import { renderAdmin } from "./views/admin.js";
 import { renderAnalysis } from "./views/analysis.js";
+import { renderChat } from "./views/chat.js";
 import { renderComputer } from "./views/computer.js";
 import { renderCredits } from "./views/credits.js";
 import { renderGame } from "./views/game.js";
 import { renderHome } from "./views/home.js";
 import { renderLogin } from "./views/login.js";
+import { renderMyCoach } from "./views/my-coach.js";
 import { renderPlay } from "./views/play.js";
 import { renderPlayer } from "./views/player.js";
+import { renderPlayers } from "./views/players.js";
 import { renderProfile } from "./views/profile.js";
 import { renderConfirmEmail, renderForgotPassword, renderResetPassword } from "./views/recovery.js";
 import { renderReview } from "./views/review.js";
@@ -29,15 +35,29 @@ let currentPrefs = applyTheme(loadLocalPrefs());
 let routeCleanup = null;
 let drawerOpen = false;
 let hasPendingChallenge = false;
+let chatUnreadCount = 0;
 const routeHistory = [];
 let lastHash = "";
 let goingBack = false;
+
+const presence = createPresenceManager();
+
+const helpWidget = createHelpWidget({ getProfile: () => currentProfile });
+document.body.appendChild(helpWidget.element);
 
 const challengeNotifier = createChallengeNotifier({
   onPendingChange: (pending) => {
     hasPendingChallenge = pending;
     renderHeader(parseRoute());
   },
+});
+
+const chatNotifier = createChatNotifier({
+  onUnreadChange: (count) => {
+    chatUnreadCount = count;
+    renderHeader(parseRoute());
+  },
+  getCurrentHash: () => window.location.hash || "#/",
 });
 
 function createBackBar() {
@@ -70,8 +90,9 @@ function createBackBar() {
 function parseRoute() {
   const raw = window.location.hash || "#/";
   const path = raw.startsWith("#") ? raw.slice(1) : raw;
-  const clean = path.split("?")[0] || "/";
-  const parts = clean.split("/").filter(Boolean);
+  const [cleanPath, queryStr = ""] = path.split("?");
+  const params = new URLSearchParams(queryStr);
+  const parts = (cleanPath || "/").split("/").filter(Boolean);
 
   if (parts.length === 0) return { name: "home" };
   if (parts[0] === "login") return { name: "login" };
@@ -79,12 +100,17 @@ function parseRoute() {
   if (parts[0] === "reset" && parts[1]) return { name: "reset", token: parts[1] };
   if (parts[0] === "confirm-email" && parts[1]) return { name: "confirm-email", token: parts[1] };
   if (parts[0] === "admin") return { name: "admin" };
-  if (parts[0] === "play") return { name: "play" };
+  if (parts[0] === "players") return { name: "players" };
+  if (parts[0] === "chat" && parts[1] === "team") return { name: "chat-team" };
+  if (parts[0] === "chat" && parts[1] === "dm" && parts[2]) return { name: "chat-dm", peerId: parts[2] };
+  if (parts[0] === "chat") return { name: "chat" };
+  if (parts[0] === "my-coach") return { name: "my-coach" };
+  if (parts[0] === "play") return { name: "play", challengePeerId: params.get("challenge") || null };
   if (parts[0] === "profile") return { name: "profile" };
   if (parts[0] === "settings") return { name: "settings" };
   if (parts[0] === "computer" && parts[1] === "review") return { name: "computer-review" };
   if (parts[0] === "computer") return { name: "computer" };
-  if (parts[0] === "analysis") return { name: "analysis" };
+  if (parts[0] === "analysis") return { name: "analysis", gameId: params.get("game") || null, fen: params.get("fen") || null };
   if (parts[0] === "credits") return { name: "credits" };
   if (parts[0] === "player" && parts[1]) return { name: "player", id: parts[1] };
   if (parts[0] === "game" && parts[1] && parts[2] === "review") return { name: "review", id: parts[1] };
@@ -149,8 +175,11 @@ function openDrawer() {
           onClick: async () => {
             closeDrawer();
             challengeNotifier.stop();
+            chatNotifier.stop();
+            presence.stop();
             await signOut();
             currentProfile = null;
+            helpWidget.syncAccount(null);
             window.location.hash = "#/";
             renderRoute();
           },
@@ -218,18 +247,27 @@ function openDrawer() {
   drawerRoot.appendChild(backdrop);
 }
 
-function navIconLink(routeName, href, iconName, label, isActive, showPulse = false) {
+function navIconLink(routeName, href, iconName, label, isActive, showPulse = false, badgeCount = 0) {
+  const fullLabel = badgeCount > 0
+    ? `${label} (${badgeCount} unread)`
+    : showPulse
+      ? `${label} (pending challenge)`
+      : label;
   return el(
     "a",
     {
       href,
       class: `icon-nav-link${isActive ? " active" : ""}`,
-      "aria-label": showPulse ? `${label} (pending challenge)` : label,
-      title: showPulse ? `${label} (pending challenge)` : label,
+      "aria-label": fullLabel,
+      title: fullLabel,
       "aria-current": isActive ? "page" : false,
     },
     createNavIcon(iconName, 20),
-    showPulse ? el("span", { class: "nav-pulse-dot", "aria-hidden": "true" }) : null,
+    badgeCount > 0
+      ? el("span", { class: "nav-unread-badge", "aria-hidden": "true", text: badgeCount > 99 ? "99+" : String(badgeCount) })
+      : showPulse
+        ? el("span", { class: "nav-pulse-dot", "aria-hidden": "true" })
+        : null,
   );
 }
 
@@ -238,7 +276,8 @@ function renderHeader(route) {
   document.title = CONFIG.TEAM_NAME;
 
   const navItems = [
-    navIconLink("home", "#/", "home", "Home", route.name === "home" || route.name === "player"),
+    navIconLink("home", "#/", "home", "Home", route.name === "home"),
+    navIconLink("players", "#/players", "players", "Players", route.name === "players" || route.name === "player"),
   ];
 
   if (currentProfile?.role === "player") {
@@ -250,6 +289,21 @@ function renderHeader(route) {
         "Play",
         route.name === "play" || route.name === "game",
         hasPendingChallenge,
+      ),
+    );
+  }
+
+  if (currentProfile?.active) {
+    navItems.push(
+      navIconLink("my-coach", "#/my-coach", "coach", "My Coach", route.name === "my-coach"),
+      navIconLink(
+        "chat",
+        "#/chat",
+        "chat",
+        "Chat",
+        route.name === "chat" || route.name === "chat-team" || route.name === "chat-dm",
+        false,
+        chatUnreadCount,
       ),
     );
   }
@@ -337,6 +391,8 @@ function renderRoute() {
   lastHash = currentHash;
 
   const route = parseRoute();
+  helpWidget.syncAccount(currentProfile);
+  document.body.classList.toggle("has-chat-open", route.name === "chat-team" || route.name === "chat-dm");
   renderHeader(route);
 
   // Back arrow at top left of every inner page (except Home)
@@ -352,8 +408,26 @@ function renderRoute() {
     case "home":
       renderHome(viewTarget);
       break;
+    case "players":
+      routeCleanup = renderPlayers(viewTarget, { profile: currentProfile, presence });
+      break;
     case "player":
-      renderPlayer(viewTarget, route.id);
+      renderPlayer(viewTarget, route.id, { profile: currentProfile, presence });
+      break;
+    case "chat":
+      routeCleanup = renderChat(viewTarget, { profile: currentProfile, presence, chatNotifier, mode: "list" });
+      break;
+    case "chat-team":
+      routeCleanup = renderChat(viewTarget, { profile: currentProfile, presence, chatNotifier, mode: "team" });
+      break;
+    case "chat-dm":
+      routeCleanup = renderChat(viewTarget, {
+        profile: currentProfile,
+        presence,
+        chatNotifier,
+        mode: "dm",
+        peerId: route.peerId,
+      });
       break;
     case "game":
       routeCleanup = renderGame(viewTarget, route.id, { profile: currentProfile });
@@ -367,8 +441,11 @@ function renderRoute() {
     case "computer-review":
       routeCleanup = renderReview(viewTarget, null, { profile: currentProfile, isComputer: true });
       break;
+    case "my-coach":
+      routeCleanup = renderMyCoach(viewTarget, { profile: currentProfile });
+      break;
     case "analysis":
-      routeCleanup = renderAnalysis(viewTarget, { profile: currentProfile });
+      routeCleanup = renderAnalysis(viewTarget, { profile: currentProfile, gameId: route.gameId, initialFen: route.fen });
       break;
     case "credits":
       renderCredits(viewTarget);
@@ -387,8 +464,11 @@ function renderRoute() {
         currentProfile,
         onSignedIn: async (profile) => {
           currentProfile = profile;
+          helpWidget.syncAccount(profile);
           await syncAccountPreferences();
+          presence.start(profile);
           challengeNotifier.start(profile);
+          chatNotifier.start(profile);
         },
       });
       break;
@@ -405,7 +485,7 @@ function renderRoute() {
       routeCleanup = renderAdmin(viewTarget, { profile: currentProfile });
       break;
     case "play":
-      routeCleanup = renderPlay(viewTarget, { profile: currentProfile });
+      routeCleanup = renderPlay(viewTarget, { profile: currentProfile, challengePeerId: route.challengePeerId });
       challengeNotifier.refresh();
       break;
     case "profile":
@@ -430,9 +510,13 @@ async function init() {
       if (currentProfile && !currentProfile.active) {
         await signOut();
         currentProfile = null;
+        helpWidget.syncAccount(null);
       } else if (currentProfile) {
+        helpWidget.syncAccount(currentProfile);
         await syncAccountPreferences();
+        presence.start(currentProfile);
         challengeNotifier.start(currentProfile);
+        chatNotifier.start(currentProfile);
       }
     } catch {
       currentProfile = null;
@@ -443,7 +527,10 @@ async function init() {
       sb.auth.onAuthStateChange((event) => {
         if (event === "SIGNED_OUT") {
           currentProfile = null;
+          helpWidget.syncAccount(null);
+          presence.stop();
           challengeNotifier.stop();
+          chatNotifier.stop();
           renderHeader(parseRoute());
         }
       });

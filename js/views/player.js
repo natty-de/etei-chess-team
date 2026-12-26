@@ -21,9 +21,11 @@ function safeSlug(name) {
     .replace(/^-+|-+$/g, "") || "player";
 }
 
-export async function renderPlayer(container, playerId) {
+export async function renderPlayer(container, playerId, { profile: viewerProfile, presence } = {}) {
   clear(container);
   container.appendChild(loadingState("Loading player..."));
+
+  const isMember = Boolean(viewerProfile && viewerProfile.active);
 
   try {
     const data = await fetchPlayerPageData(playerId);
@@ -34,7 +36,7 @@ export async function renderPlayer(container, playerId) {
           "div",
           { class: "stack" },
           alertBox("Player not found.", "error"),
-          el("a", { href: "#/", class: "btn btn-ghost", text: "Back to home" }),
+          el("a", { href: "#/players", class: "btn btn-ghost", text: "Back to Players" }),
         ),
       );
       return;
@@ -43,6 +45,29 @@ export async function renderPlayer(container, playerId) {
     const { profile, games, record } = data;
     const otherIds = games.flatMap((g) => [g.white_id, g.black_id]);
     const profiles = await fetchProfilesByIds(otherIds);
+
+    const isSelf = isMember && viewerProfile.id === profile.id;
+    const online = isMember && presence ? presence.isOnline(profile.id) : false;
+
+    const actionButtons = [];
+    if (isMember && !isSelf && profile.active) {
+      if (viewerProfile.role === "player") {
+        actionButtons.push(
+          el("a", {
+            href: `#/play?challenge=${encodeURIComponent(profile.id)}`,
+            class: "btn btn-sm btn-primary",
+            text: "Challenge",
+          }),
+        );
+      }
+      actionButtons.push(
+        el("a", {
+          href: `#/chat/dm/${encodeURIComponent(profile.id)}`,
+          class: "btn btn-sm",
+          text: "Message",
+        }),
+      );
+    }
 
     clear(container);
     const root = el("div", { class: "stack" });
@@ -56,11 +81,19 @@ export async function renderPlayer(container, playerId) {
           { class: "row-between" },
           el(
             "div",
-            { class: "row" },
+            { class: "row", style: "gap: 0.45rem;" },
+            isMember
+              ? el("span", {
+                class: `status-dot ${online ? "online" : "offline"}`,
+                role: "img",
+                "aria-label": online ? "Online" : "Offline",
+                title: online ? "Online" : "Offline",
+              })
+              : null,
             el("h1", { text: profile.display_name }),
             !profile.active ? el("span", { class: "badge", text: "Inactive" }) : null,
           ),
-          el("a", { href: "#/", class: "btn btn-sm btn-ghost", text: "Standings" }),
+          actionButtons.length ? el("div", { class: "row" }, ...actionButtons) : null,
         ),
         profile.bio
           ? el("p", { style: "margin: 0.2rem 0 0; white-space: pre-wrap;", text: profile.bio })
@@ -127,22 +160,39 @@ export async function renderPlayer(container, playerId) {
         const reason = formatEndReason(g.end_reason);
         if (reason) meta.push(reason);
 
+        const hasMoves = Boolean(g.pgn && g.pgn.trim() && g.end_reason !== "result_only");
+
         list.appendChild(
           el(
-            "a",
-            { class: "list-item game-history-link", href: `#/game/${g.id}` },
+            "div",
+            { class: "list-item", style: "flex-direction: column; align-items: stretch; gap: 0.45rem;" },
             el(
-              "div",
-              { class: "list-item-main" },
-              el("span", { class: "game-link-title", text: oppName }),
+              "a",
+              { class: "row-between game-history-link", href: `#/game/${g.id}`, style: "padding: 0.15rem 0;" },
               el(
                 "div",
-                { class: "row", style: "gap: 0.35rem;" },
-                el("span", { class: "small dim", text: meta.filter(Boolean).join(" · ") }),
-                g.edited_by_admin ? el("span", { class: "edited-tag", text: "edited by admin" }) : null,
+                { class: "list-item-main" },
+                el("span", { class: "game-link-title", text: oppName }),
+                el(
+                  "div",
+                  { class: "row", style: "gap: 0.35rem;" },
+                  el("span", { class: "small dim", text: meta.filter(Boolean).join(" · ") }),
+                  g.edited_by_admin ? el("span", { class: "edited-tag", text: "edited by admin" }) : null,
+                ),
               ),
+              createOutcomeIcon(outcome),
             ),
-            createOutcomeIcon(outcome),
+            el(
+              "div",
+              { class: "row", style: "gap: 0.35rem;" },
+              el("a", { href: `#/game/${g.id}`, class: "btn btn-sm btn-ghost", text: "Replay" }),
+              hasMoves
+                ? el("a", { href: `#/game/${g.id}/review`, class: "btn btn-sm btn-ghost", text: "Review" })
+                : null,
+              hasMoves
+                ? el("a", { href: `#/analysis?game=${g.id}`, class: "btn btn-sm btn-ghost", text: "Analysis" })
+                : null,
+            ),
           ),
         );
       }
