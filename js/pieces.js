@@ -84,7 +84,7 @@ export function createPieceSvg(type, color, className = "piece-svg") {
   const isWhite = color === "w";
   const fill = isWhite ? "var(--piece-white-fill)" : "var(--piece-black-fill)";
   const stroke = isWhite ? "var(--piece-white-stroke)" : "var(--piece-black-stroke)";
-  const accentStroke = isWhite ? "#1e3a46" : "#67e8f9";
+  const accentStroke = isWhite ? "#1e3a46" : "var(--cyan-bright)";
 
   const svg = svgEl("svg", {
     viewBox: "0 0 45 45",
@@ -136,8 +136,20 @@ export function createBrandMark() {
     class: "brand-mark",
     "aria-hidden": "true",
   });
-  svg.appendChild(svgEl("rect", { width: "32", height: "32", rx: "7", fill: "#102a33", stroke: "#0891b2", "stroke-width": "1.5" }));
-  svg.appendChild(svgEl("circle", { cx: "16", cy: "9.5", r: "3.3", fill: "#22d3ee" }));
-  svg.appendChild(svgEl("path", { d: "M11.5 14.5h9l-1 4.2 3 6.3v2h-13v-2l3-6.3-1-4.2z", fill: "#22d3ee" }));
+  svg.appendChild(
+    svgEl("rect", {
+      width: "32",
+      height: "32",
+      rx: "7",
+      style: "fill: var(--cyan-soft); stroke: var(--cyan-deep); stroke-width: 1.5;",
+    }),
+  );
+  svg.appendChild(svgEl("circle", { cx: "16", cy: "9.5", r: "3.3", style: "fill: var(--accent);" }));
+  svg.appendChild(
+    svgEl("path", {
+      d: "M11.5 14.5h9l-1 4.2 3 6.3v2h-13v-2l3-6.3-1-4.2z",
+      style: "fill: var(--accent);",
+    }),
+  );
   return svg;
 }

@@ -9,9 +9,9 @@ import {
   formatPoints,
   formatTimeControl,
   loadingState,
-  shortResult,
 } from "../dom.js";
 import { buildAllGamesPgn, buildPlayerCsv, downloadFile } from "../export.js";
+import { createOutcomeIcon } from "../icons.js";
 import { fetchPlayerPageData, fetchProfilesByIds } from "../supabase.js";
 
 function safeSlug(name) {
@@ -105,12 +105,7 @@ export async function renderPlayer(container, playerId) {
     const gamesCard = el(
       "section",
       { class: "card stack-sm" },
-      el(
-        "div",
-        { class: "row-between" },
-        el("h2", { text: "Finished games" }),
-        exportBar,
-      ),
+      el("div", { class: "row-between" }, el("h2", { text: "Finished games" }), exportBar),
     );
 
     if (games.length === 0) {
@@ -122,42 +117,32 @@ export async function renderPlayer(container, playerId) {
         const oppId = isWhite ? g.black_id : g.white_id;
         const oppName = profiles.get(oppId)?.display_name || "Unknown";
         const colorText = isWhite ? "White" : "Black";
-        let outcome = "Draw";
-        if (g.result === "1-0") outcome = isWhite ? "Win" : "Loss";
-        else if (g.result === "0-1") outcome = isWhite ? "Loss" : "Win";
+        let outcome = "draw";
+        if (g.result === "1-0") outcome = isWhite ? "win" : "loss";
+        else if (g.result === "0-1") outcome = isWhite ? "loss" : "win";
 
-        const meta = [colorText, formatMode(g.mode)];
+        const meta = [formatDate(g.finished_at || g.created_at), colorText, formatMode(g.mode)];
         const tc = formatTimeControl(g.time_initial_ms, g.time_increment_ms);
         if (tc) meta.push(tc);
         const reason = formatEndReason(g.end_reason);
         if (reason) meta.push(reason);
-        const dateStr = formatDate(g.finished_at || g.created_at);
-        if (dateStr) meta.push(dateStr);
 
         list.appendChild(
           el(
-            "div",
-            { class: "list-item" },
+            "a",
+            { class: "list-item game-history-link", href: `#/game/${g.id}` },
             el(
               "div",
               { class: "list-item-main" },
-              el("a", {
-                class: "game-link-title",
-                href: `#/game/${g.id}`,
-                text: `vs ${oppName}`,
-              }),
+              el("span", { class: "game-link-title", text: oppName }),
               el(
                 "div",
                 { class: "row", style: "gap: 0.35rem;" },
-                el("span", { class: "small dim", text: meta.join(" · ") }),
+                el("span", { class: "small dim", text: meta.filter(Boolean).join(" · ") }),
                 g.edited_by_admin ? el("span", { class: "edited-tag", text: "edited by admin" }) : null,
               ),
             ),
-            el("a", {
-              class: "result-pill",
-              href: `#/game/${g.id}`,
-              text: `${outcome} ${shortResult(g.result)}`,
-            }),
+            createOutcomeIcon(outcome),
           ),
         );
       }

@@ -100,9 +100,17 @@ export function createBoard(initialOptions = {}) {
     allowedColor: null,
     lastMove: null,
     arrows: [],
+    coordinates: true,
+    showDests: true,
+    animationEnabled: true,
+    autoQueen: false,
+    allowPremoves: false,
+    premoveColor: null, // 'w' | 'b' | null (for online games when waiting on opponent)
     onMove: null,
     ...initialOptions,
   };
+
+  let pendingPremove = null; // { from, to } | null
 
   let badgeSpec = null; // { square, node }
   let applied = null;
@@ -127,14 +135,28 @@ export function createBoard(initialOptions = {}) {
     if (!badgeSpec || !badgeSpec.square || !badgeSpec.node) return;
     const pos = squareCornerPercent(badgeSpec.square, state.orientation);
     if (!pos) return;
-    const holder = el(
-      "div",
-      {
-        class: "square-corner-badge",
-        style: `left: ${pos.leftPct}%; top: ${pos.topPct}%;`,
-      },
-      badgeSpec.node,
-    );
+    const attrs = {
+      class: badgeSpec.onClick ? "square-corner-badge clickable" : "square-corner-badge",
+      style: `left: ${pos.leftPct}%; top: ${pos.topPct}%;`,
+    };
+    if (badgeSpec.onClick) {
+      attrs.role = "button";
+      attrs.tabindex = "0";
+      attrs["aria-label"] = badgeSpec.label || "Explain move label";
+      attrs.title = badgeSpec.label || "Explain move label";
+      attrs.onClick = (e) => {
+        e.stopPropagation();
+        badgeSpec.onClick();
+      };
+      attrs.onKeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          e.stopPropagation();
+          badgeSpec.onClick();
+        }
+      };
+    }
+    const holder = el("div", attrs, badgeSpec.node);
     badgeLayer.appendChild(holder);
   }
 
@@ -154,21 +176,38 @@ export function createBoard(initialOptions = {}) {
       }
     }
 
+    const canPremoveNow = Boolean(
+      state.allowPremoves &&
+      state.premoveColor &&
+      state.premoveColor !== turn &&
+      !state.interactive,
+    );
+    const premoveCgColor = canPremoveNow
+      ? (state.premoveColor === "w" ? "white" : "black")
+      : undefined;
+
     return {
       meta: {
         fen: state.fen,
+        turnColor,
         orientation,
         interactive: state.interactive,
         allowedColor: state.allowedColor,
         lastMove: state.lastMove ? { ...state.lastMove } : null,
         checkSq: checkSq || false,
         arrowsKey: arrowsKey(state.arrows),
+        coordinates: Boolean(state.coordinates),
+        showDests: Boolean(state.showDests),
+        animationEnabled: Boolean(state.animationEnabled),
+        canPremoveNow,
+        premoveCgColor: premoveCgColor || "",
+        needsMoveStateSync: false,
       },
       cfg: {
         fen: state.fen,
         orientation,
         turnColor,
-        coordinates: true,
+        coordinates: Boolean(state.coordinates),
         autoCastle: true,
         check: checkSq || false,
         lastMove: state.lastMove ? [state.lastMove.from, state.lastMove.to] : undefined,
@@ -178,28 +217,38 @@ export function createBoard(initialOptions = {}) {
           check: true,
         },
         animation: {
-          enabled: true,
-          duration: 180,
+          enabled: Boolean(state.animationEnabled),
+          duration: state.animationEnabled ? 180 : 0,
         },
         movable: {
           free: false,
-          color: movableColor,
-          dests,
-          showDests: true,
+          color: canPremoveNow ? premoveCgColor : movableColor,
+          dests: canPremoveNow ? new Map() : dests,
+          showDests: Boolean(state.showDests),
           rookCastle: false,
           events: {
             after: handleMove,
           },
         },
         draggable: {
-          enabled: state.interactive,
+          enabled: Boolean(state.interactive || canPremoveNow),
           showGhost: true,
         },
         selectable: {
-          enabled: state.interactive,
+          enabled: Boolean(state.interactive || canPremoveNow),
         },
         premovable: {
-          enabled: false,
+          enabled: canPremoveNow,
+          showDests: Boolean(state.showDests),
+          castle: true,
+          events: {
+            set: (orig, dest) => {
+              pendingPremove = { from: orig, to: dest };
+            },
+            unset: () => {
+              pendingPremove = null;
+            },
+          },
         },
         drawable: {
           enabled: true,
@@ -251,10 +300,14 @@ export function createBoard(initialOptions = {}) {
       const needsPromo = legal.some((m) => m.flags.includes("p"));
       let promotion;
       if (needsPromo) {
-        promotion = await askPromotion(chess.turn());
-        if (!promotion) {
-          syncBoard(true);
-          return;
+        if (state.autoQueen) {
+          promotion = "q";
+        } else {
+          promotion = await askPromotion(chess.turn());
+          if (!promotion) {
+            syncBoard(true);
+            return;
+          }
         }
       }
 
@@ -271,6 +324,9 @@ export function createBoard(initialOptions = {}) {
       if (applied && !needsPromo) {
         applied.fen = nextFen;
         applied.lastMove = nextLastMove;
+        // Mark move-state stale so syncBoard MUST push new turnColor, movable dests, and check!
+        // Without this, allowedColor:"both" screens (Analysis, Review, Admin Record) froze after move 1.
+        applied.needsMoveStateSync = true;
       }
 
       if (typeof state.onMove === "function") {
@@ -294,6 +350,7 @@ export function createBoard(initialOptions = {}) {
 
   function syncBoard(force = false) {
     const { meta, cfg } = computeFullConfig();
+    wrap.classList.toggle("hide-coords", !state.coordinates);
 
     if (!cg) {
       cg = Chessground(cgEl, cfg);
@@ -306,35 +363,63 @@ export function createBoard(initialOptions = {}) {
 
     if (!force && applied) {
       const fenChanged = meta.fen !== applied.fen;
+      const moveStateStale = Boolean(applied.needsMoveStateSync);
+      const turnChanged = meta.turnColor !== applied.turnColor;
       const orientChanged = meta.orientation !== applied.orientation;
       const interactChanged =
-        meta.interactive !== applied.interactive || meta.allowedColor !== applied.allowedColor;
+        meta.interactive !== applied.interactive ||
+        meta.allowedColor !== applied.allowedColor ||
+        meta.canPremoveNow !== applied.canPremoveNow ||
+        meta.premoveCgColor !== applied.premoveCgColor;
+      const optsChanged =
+        meta.coordinates !== applied.coordinates ||
+        meta.showDests !== applied.showDests ||
+        meta.animationEnabled !== applied.animationEnabled;
       const lastMoveChanged = !sameLastMove(meta.lastMove, applied.lastMove);
       const checkChanged = meta.checkSq !== applied.checkSq;
       const arrowsChanged = meta.arrowsKey !== applied.arrowsKey;
 
-      if (!fenChanged && !orientChanged && !interactChanged && !lastMoveChanged && !checkChanged && !arrowsChanged) {
+      if (
+        !fenChanged &&
+        !moveStateStale &&
+        !turnChanged &&
+        !orientChanged &&
+        !interactChanged &&
+        !optsChanged &&
+        !lastMoveChanged &&
+        !checkChanged &&
+        !arrowsChanged
+      ) {
         return;
       }
 
       const patch = {};
       if (fenChanged) patch.fen = cfg.fen;
       if (orientChanged) patch.orientation = cfg.orientation;
-      if (fenChanged || interactChanged) {
+      if (optsChanged) {
+        patch.coordinates = cfg.coordinates;
+        patch.animation = cfg.animation;
+      }
+      if (fenChanged || moveStateStale || turnChanged || interactChanged || optsChanged) {
         patch.turnColor = cfg.turnColor;
         patch.movable = cfg.movable;
         patch.draggable = cfg.draggable;
         patch.selectable = cfg.selectable;
+        patch.premovable = cfg.premovable;
       }
-      if (fenChanged || lastMoveChanged) patch.lastMove = cfg.lastMove;
-      if (fenChanged || checkChanged) patch.check = cfg.check;
+      if (fenChanged || moveStateStale || lastMoveChanged) patch.lastMove = cfg.lastMove;
+      if (fenChanged || moveStateStale || checkChanged) patch.check = cfg.check;
       if (arrowsChanged) cg.setAutoShapes(state.arrows || []);
 
       if (Object.keys(patch).length > 0) {
         cg.set(patch);
       }
+      if (!meta.canPremoveNow && !meta.interactive && pendingPremove) {
+        pendingPremove = null;
+        if (typeof cg.cancelPremove === "function") cg.cancelPremove();
+      }
       applied = meta;
-      if (orientChanged) renderBadge();
+      if (orientChanged || optsChanged) renderBadge();
     } else {
       cg.set(cfg);
       applied = meta;
@@ -371,9 +456,49 @@ export function createBoard(initialOptions = {}) {
     if (cg) cg.setAutoShapes(nextArrows);
   }
 
-  function setBadge(square, iconNode) {
-    badgeSpec = square && iconNode ? { square, node: iconNode } : null;
+  function setBadge(square, iconNode, opts = null) {
+    badgeSpec = square && iconNode
+      ? {
+        square,
+        node: iconNode,
+        onClick: typeof opts?.onClick === "function" ? opts.onClick : null,
+        label: opts?.label || "",
+      }
+      : null;
     renderBadge();
+  }
+
+  function cancelPremove() {
+    pendingPremove = null;
+    if (cg && typeof cg.cancelPremove === "function") cg.cancelPremove();
+  }
+
+  function getPremove() {
+    return pendingPremove ? { ...pendingPremove } : null;
+  }
+
+  function consumePremoveIfLegal() {
+    if (!pendingPremove) return null;
+    const { from, to } = pendingPremove;
+    pendingPremove = null;
+    if (cg && typeof cg.cancelPremove === "function") cg.cancelPremove();
+
+    const chess = buildChess();
+    const legal = chess.moves({ square: from, verbose: true }).filter((m) => m.to === to);
+    if (legal.length === 0) return null;
+
+    const needsPromo = legal.some((m) => m.flags.includes("p"));
+    const promotion = needsPromo ? "q" : undefined;
+    const appliedMove = chess.move(promotion ? { from, to, promotion } : { from, to });
+    if (!appliedMove) return null;
+    return {
+      from,
+      to,
+      promotion,
+      move: appliedMove,
+      nextFen: chess.fen(),
+      needsPromoChoice: needsPromo && !state.autoQueen,
+    };
   }
 
   function destroy() {
@@ -387,6 +512,7 @@ export function createBoard(initialOptions = {}) {
     }
     applied = null;
     badgeSpec = null;
+    pendingPremove = null;
   }
 
   syncBoard(true);
@@ -397,6 +523,9 @@ export function createBoard(initialOptions = {}) {
     redrawAll,
     setArrows,
     setBadge,
+    cancelPremove,
+    getPremove,
+    consumePremoveIfLegal,
     destroy,
   };
 }

@@ -68,6 +68,16 @@ export function renderCredits(container) {
         el(
           "div",
           { class: "card-tight" },
+          el("strong", { text: "Inter Font (OFL-1.1)" }),
+          el("p", {
+            class: "small muted",
+            style: "margin: 0.2rem 0 0;",
+            text: "Bundled locally in vendor/fonts/ for identical typography across browsers.",
+          }),
+        ),
+        el(
+          "div",
+          { class: "card-tight" },
           el("strong", { text: "Move & Capture Sounds (CC0-1.0)" }),
           el("p", {
             class: "small muted",

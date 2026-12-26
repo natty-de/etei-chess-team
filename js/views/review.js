@@ -1,40 +1,44 @@
 import { createBoard } from "../board.js";
-import { Chess, buildReplaySnapshots, pairMoves } from "../chess-engine.js";
+import { Chess, buildReplaySnapshots, computeMaterialFromFen, pairMoves } from "../chess-engine.js";
 import {
   bestMoveArrow,
   checkEngineLock,
+  createCapturedStrip,
   createEvalBar,
-  createMuteButton,
+  createReplayController,
   renderEngineLockedView,
 } from "../components.js";
-import { alertBox, clear, el, formatResultLabel, loadingState } from "../dom.js";
+import { alertBox, clear, el, formatResultLabel, loadingState, scrollListToItem } from "../dom.js";
 import {
   REVIEW_LABELS,
+  REVIEW_SCAN_DEPTH,
+  REVIEW_VERIFY_DEPTH,
   classifyMove,
   createEmptyLabelCounts,
   createStockfish,
+  explainMoveLabel,
   formatScore,
   getCachedReview,
-  isMaterialSacrifice,
+  needsHighDepthRecheck,
+  pvToSan,
   scoreToWinChance,
   setCachedReview,
+  verifySacrificeByPv,
   winLossToAccuracy,
 } from "../engine.js";
+import { createGameOptionsMenu, getStoredGameOptions } from "../game-options.js";
 import { loadOpeningsBook, lookupBookMove } from "../openings.js";
 import { createLabelIconSvg } from "../review-icons.js";
 import { playSound } from "../sound.js";
 import { fetchGameById, fetchProfilesByIds } from "../supabase.js";
 
-const REVIEW_DEPTH = 10;
-
-// Holds an unsaved computer game for instant review at #/computer/review
 let pendingComputerReview = null;
 
 export function setPendingComputerReview(data) {
   pendingComputerReview = data;
 }
 
-function buildSummaryCard({ whiteName, blackName, whiteAcc, blackAcc, whiteCounts, blackCounts }) {
+function buildSummaryCard({ whiteName, blackName, whiteAcc, blackAcc, whiteCounts, blackCounts, partialNote = "" }) {
   const rows = REVIEW_LABELS.map((label) =>
     el(
       "tr",
@@ -53,6 +57,7 @@ function buildSummaryCard({ whiteName, blackName, whiteAcc, blackAcc, whiteCount
     "section",
     { class: "card stack-sm" },
     el("h2", { text: "Game review summary" }),
+    partialNote ? alertBox(partialNote, "warn") : null,
     el(
       "div",
       { class: "accuracy-grid" },
@@ -98,12 +103,20 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
 
   let disposed = false;
   let cancelled = false;
-  let engine = null;
+  let reviewEngine = null;
+  let exploreEngine = null;
+  let exploreRunId = 0;
   let board = null;
   let flipped = false;
   let activePly = 0;
   let totalPositions = 0;
   let stepFn = null;
+
+  // Explore state ("Play during review") — never modifies saved game or review cache!
+  let exploring = false;
+  let exploreStack = []; // [{ fen, lastMove, san, captured, evalRes, label }]
+  let showExplain = false;
+  let replay = null;
 
   function onKeyDown(e) {
     if (!stepFn) return;
@@ -121,10 +134,16 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
   function cleanup() {
     disposed = true;
     cancelled = true;
+    exploreRunId++;
+    if (replay) replay.destroy();
     document.removeEventListener("keydown", onKeyDown);
-    if (engine) {
-      engine.dispose();
-      engine = null;
+    if (reviewEngine) {
+      reviewEngine.dispose();
+      reviewEngine = null;
+    }
+    if (exploreEngine) {
+      exploreEngine.dispose();
+      exploreEngine = null;
     }
     if (board) {
       board.destroy();
@@ -203,21 +222,30 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
     totalPositions = snapshots.length;
     const sanHistory = snapshots.slice(1).map((s) => s.san);
 
-    // Deterministic review cache keyed by exact PGN + depth
-    const reviewCacheKey = `${game.pgn.trim()}|d${REVIEW_DEPTH}|mpv2`;
+    // Deterministic cache keyed by exact PGN + scan/verify depths + strict label version
+    const reviewCacheKey = `${game.pgn.trim()}|d${REVIEW_SCAN_DEPTH}-v${REVIEW_VERIFY_DEPTH}|mpv2|lbl-v2`;
     const cachedReview = getCachedReview(reviewCacheKey);
 
-    const positionEvals = cachedReview ? cachedReview.positionEvals : new Array(totalPositions).fill(null);
-    const moveReviews = cachedReview ? cachedReview.moveReviews : new Array(totalPositions).fill(null);
+    let positionEvals = cachedReview ? cachedReview.positionEvals.slice() : new Array(totalPositions).fill(null);
+    let moveReviews = cachedReview ? cachedReview.moveReviews.slice() : new Array(totalPositions).fill(null);
+    let verifiedSet = new Set();
+    let analysisStatus = cachedReview ? "complete" : "idle"; // 'idle' | 'running' | 'stopped' | 'complete' | 'error'
+    let opts = getStoredGameOptions("engine");
 
     const evalBar = createEvalBar();
-    board = createBoard({ interactive: false });
+    const topBar = el("div", { class: "player-bar" });
+    const botBar = el("div", { class: "player-bar" });
+    board = createBoard({
+      interactive: true,
+      coordinates: opts.coordinates,
+      showDests: opts.legalMoveDots,
+    });
 
     const progressFill = el("div", { class: "progress-fill", style: `width: ${cachedReview ? 100 : 0}%;` });
     const progressText = el("span", {
       class: "small muted",
       text: cachedReview
-        ? "Loaded cached review (instant)."
+        ? `Loaded cached review (depth ${REVIEW_SCAN_DEPTH}, verified at depth ${REVIEW_VERIFY_DEPTH}).`
         : `Preparing Stockfish (0 / ${totalPositions})...`,
     });
     const cancelBtn = el("button", {
@@ -227,22 +255,69 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       text: "Cancel",
       onClick: () => {
         cancelled = true;
-        if (engine) {
-          engine.dispose();
-          engine = null;
+        analysisStatus = "stopped";
+        if (reviewEngine) {
+          reviewEngine.dispose();
+          reviewEngine = null;
         }
-        cancelBtn.hidden = true;
-        progressText.textContent = "Analysis stopped. Showing completed moves.";
+        const analyzedMoves = countAnalyzedMoves();
+        const totalMoves = Math.max(0, totalPositions - 1);
+        progressFill.style.width = `${totalMoves ? Math.round((analyzedMoves / totalMoves) * 100) : 0}%`;
+        progressText.textContent = `Analysis stopped (${analyzedMoves} / ${totalMoves} moves analyzed).`;
+        syncProgressButtons();
+        updateSummary();
       },
     });
+    const resumeBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-primary",
+      hidden: true,
+      text: "Resume",
+      onClick: () => {
+        runReviewAnalysis({ reset: false });
+      },
+    });
+    const restartBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-ghost",
+      hidden: true,
+      text: "Restart",
+      onClick: () => {
+        runReviewAnalysis({ reset: true });
+      },
+    });
+
+    function countAnalyzedMoves() {
+      let n = 0;
+      for (let i = 1; i < totalPositions; i++) {
+        if (moveReviews[i]) n++;
+      }
+      return n;
+    }
+
+    function syncProgressButtons() {
+      const running = analysisStatus === "running";
+      const stopped = analysisStatus === "stopped" || analysisStatus === "error";
+      const hasRemaining = countAnalyzedMoves() < Math.max(0, totalPositions - 1);
+      cancelBtn.hidden = !running;
+      resumeBtn.hidden = !(stopped && hasRemaining);
+      restartBtn.hidden = !(stopped || analysisStatus === "complete");
+    }
+
     const progressBox = el(
       "div",
       { class: "card stack-sm" },
-      el("div", { class: "row-between" }, progressText, cancelBtn),
+      el(
+        "div",
+        { class: "row-between" },
+        progressText,
+        el("div", { class: "row" }, cancelBtn, resumeBtn, restartBtn),
+      ),
       el("div", { class: "progress-track" }, progressFill),
     );
 
     const summarySlot = el("div");
+    const exploringSlot = el("div");
     const detailSlot = el("div");
     const movesSlot = el("div");
     const counterEl = el("span", { class: "small muted" });
@@ -276,7 +351,147 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       };
     }
 
+    function exitExploring() {
+      exploring = false;
+      exploreStack = [];
+      exploreRunId++;
+      if (exploreEngine) {
+        exploreEngine.stop();
+      }
+      updateUi();
+    }
+
+    function handleBoardMove({ from, to, promotion, move }) {
+      const baseSnap = exploring && exploreStack.length > 0
+        ? exploreStack[exploreStack.length - 1]
+        : {
+          fen: snapshots[activePly].fen,
+          captured: snapshots[activePly].captured,
+          evalRes: positionEvals[activePly],
+        };
+
+      const c = new Chess(baseSnap.fen);
+      const played = c.move(promotion ? { from, to, promotion } : { from, to });
+      if (!played) {
+        updateUi();
+        return;
+      }
+
+      if (c.inCheck()) playSound("check");
+      else if (played.flags.includes("c") || played.flags.includes("e")) playSound("capture");
+      else playSound("move");
+
+      const prevCap = baseSnap.captured || { byWhite: [], byBlack: [], advantage: 0 };
+      const byWhite = [...prevCap.byWhite];
+      const byBlack = [...prevCap.byBlack];
+      if (played.captured) {
+        if (played.color === "w") byWhite.push(played.captured);
+        else byBlack.push(played.captured);
+      }
+      const mat = computeMaterialFromFen(c.fen());
+      const order = ["q", "r", "b", "n", "p"];
+      byWhite.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+      byBlack.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+
+      const nextEntry = {
+        fen: c.fen(),
+        lastMove: { from, to },
+        san: played.san,
+        moverColor: played.color,
+        captured: { byWhite, byBlack, advantage: mat.advantage },
+        beforeFen: baseSnap.fen,
+        beforeEval: baseSnap.evalRes || null,
+        evalRes: null,
+        label: null,
+      };
+
+      if (!exploring) {
+        exploring = true;
+        exploreStack = [nextEntry];
+      } else {
+        exploreStack.push(nextEntry);
+      }
+
+      updateUi();
+      analyzeExploreEntry(nextEntry);
+    }
+
+    async function analyzeExploreEntry(entry) {
+      if (!opts.engine) return;
+      const runId = ++exploreRunId;
+      if (!exploreEngine) exploreEngine = createStockfish();
+
+      try {
+        // Ensure we have evaluation BEFORE the tried move too so we can label it!
+        let beforeRes = entry.beforeEval;
+        if (!beforeRes) {
+          beforeRes = await exploreEngine.analyze(entry.beforeFen, {
+            depth: REVIEW_SCAN_DEPTH,
+            multiPv: 2,
+            clearState: true,
+          });
+          if (disposed || runId !== exploreRunId || !beforeRes) return;
+          entry.beforeEval = beforeRes;
+        }
+
+        const afterRes = await exploreEngine.analyze(entry.fen, {
+          depth: REVIEW_SCAN_DEPTH,
+          multiPv: 2,
+          clearState: true,
+        });
+        if (disposed || runId !== exploreRunId || !afterRes) return;
+        entry.evalRes = afterRes;
+
+        const movedByWhite = entry.moverColor === "w";
+        const beforeWin = movedByWhite
+          ? scoreToWinChance(beforeRes.score)
+          : 100 - scoreToWinChance(beforeRes.score);
+        const afterWin = movedByWhite
+          ? scoreToWinChance(afterRes.score)
+          : 100 - scoreToWinChance(afterRes.score);
+        const secondBestWin = beforeRes.secondScore
+          ? (movedByWhite ? scoreToWinChance(beforeRes.secondScore) : 100 - scoreToWinChance(beforeRes.secondScore))
+          : null;
+        const playedUci = `${entry.lastMove.from}${entry.lastMove.to}`;
+        const isBestMove = Boolean(beforeRes.bestMove && beforeRes.bestMove.startsWith(playedUci));
+        const legalCount = new Chess(entry.beforeFen).moves().length;
+        const isSac = verifySacrificeByPv(entry.beforeFen, entry.lastMove.from, entry.lastMove.to, afterRes.pv);
+        const loss = Math.max(0, beforeWin - afterWin);
+        const gap = secondBestWin !== null ? Math.max(0, beforeWin - secondBestWin) : 0;
+        const bestLineSan = pvToSan(entry.beforeFen, beforeRes.pv, 6);
+        const bestMoveSan = bestLineSan[0] || (beforeRes.bestMove ? pvToSan(entry.beforeFen, [beforeRes.bestMove], 1)[0] : "") || beforeRes.bestMove || "";
+
+        entry.label = classifyMove({
+          beforeWin,
+          afterWin,
+          secondBestWin,
+          isBestMove,
+          isBook: false,
+          isSacrifice: isSac,
+          prevOpponentLoss: 0,
+          legalMovesCount: legalCount,
+        });
+        entry.bestMoveBefore = beforeRes.bestMove;
+        entry.meta = {
+          label: entry.label,
+          loss,
+          gap,
+          evalBeforeStr: formatScore(beforeRes.score),
+          evalAfterStr: formatScore(afterRes.score),
+          bestMove: beforeRes.bestMove,
+          bestMoveSan,
+          bestLineSan,
+          reason: explainMoveLabel({ label: entry.label, loss, gap, bestMoveSan }),
+        };
+
+        if (!disposed && runId === exploreRunId) updateUi();
+      } catch {
+        // Ignore transient stop/cancel errors
+      }
+    }
+
     function goToPly(next, silent = false) {
+      if (exploring) exitExploring();
       const clamped = Math.max(0, Math.min(totalPositions - 1, next));
       if (clamped === activePly && !silent) return;
       activePly = clamped;
@@ -284,18 +499,37 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       updateUi();
     }
 
-    stepFn = (delta) => goToPly(activePly + delta, false);
+    stepFn = (delta) => {
+      if (exploring) {
+        if (delta < 0) {
+          exploreStack.pop();
+          if (exploreStack.length === 0) exitExploring();
+          else updateUi();
+        }
+        return;
+      }
+      goToPly(activePly + delta, false);
+    };
 
-    const firstBtn = el("button", { type: "button", class: "btn btn-sm", text: "« Start", onClick: () => goToPly(0, false) });
-    const prevBtn = el("button", { type: "button", class: "btn btn-sm", text: "‹ Back", onClick: () => goToPly(activePly - 1, false) });
-    const nextBtn = el("button", { type: "button", class: "btn btn-sm", text: "Forward ›", onClick: () => goToPly(activePly + 1, false) });
-    const endBtn = el("button", { type: "button", class: "btn btn-sm", text: "End »", onClick: () => goToPly(totalPositions - 1, false) });
+    replay = createReplayController({
+      getPly: () => activePly,
+      getMaxPly: () => Math.max(0, totalPositions - 1),
+      onStep: (val, isAbsolute) => {
+        if (isAbsolute) goToPly(val, false);
+        else stepFn(val);
+      },
+    });
 
     let lastSummaryKey = "";
-
     function updateSummary() {
       const stats = computeStats();
-      const key = `${stats.whiteAcc}|${stats.blackAcc}|${JSON.stringify(stats.whiteCounts)}|${JSON.stringify(stats.blackCounts)}`;
+      const analyzedMoves = countAnalyzedMoves();
+      const totalMoves = Math.max(0, totalPositions - 1);
+      const isPartial = (analysisStatus === "stopped" || analysisStatus === "error") && analyzedMoves < totalMoves;
+      const partialNote = isPartial
+        ? `Partial summary — only ${analyzedMoves} of ${totalMoves} moves were analyzed. Click Resume to finish or Restart to re-run.`
+        : "";
+      const key = `${analysisStatus}|${analyzedMoves}|${stats.whiteAcc}|${stats.blackAcc}|${JSON.stringify(stats.whiteCounts)}|${JSON.stringify(stats.blackCounts)}`;
       if (key === lastSummaryKey) return;
       lastSummaryKey = key;
       clear(summarySlot);
@@ -307,52 +541,116 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
           blackAcc: stats.blackAcc,
           whiteCounts: stats.whiteCounts,
           blackCounts: stats.blackCounts,
+          partialNote,
         }),
       );
     }
 
-    function updateUi() {
-      const snap = snapshots[activePly];
-      const evalBefore = activePly > 0 ? positionEvals[activePly - 1] : null;
-      const curEval = positionEvals[activePly];
-      const revNow = activePly > 0 ? moveReviews[activePly] : null;
+    function updatePlayerBars(cap) {
+      const topIsWhite = flipped;
+      clear(topBar);
+      clear(botBar);
+      topBar.appendChild(
+        el(
+          "div",
+          { class: "player-bar-left" },
+          el("span", { class: "small", style: "font-weight: 600;", text: topIsWhite ? whiteName : blackName }),
+          opts.capturedPieces
+            ? createCapturedStrip(
+              topIsWhite ? cap.byWhite : cap.byBlack,
+              topIsWhite ? "b" : "w",
+              topIsWhite ? Math.max(0, cap.advantage) : Math.max(0, -cap.advantage),
+            )
+            : null,
+        ),
+      );
+      botBar.appendChild(
+        el(
+          "div",
+          { class: "player-bar-left" },
+          el("span", { class: "small", style: "font-weight: 600;", text: topIsWhite ? blackName : whiteName }),
+          opts.capturedPieces
+            ? createCapturedStrip(
+              topIsWhite ? cap.byBlack : cap.byWhite,
+              topIsWhite ? "w" : "b",
+              topIsWhite ? Math.max(0, -cap.advantage) : Math.max(0, cap.advantage),
+            )
+            : null,
+        ),
+      );
+    }
 
-      // Thick, high-contrast arrows:
-      // Green arrow = missed better move on Inaccuracy/Mistake/Miss/Blunder
-      // Cyan arrow = best move in current position
+    function updateUi() {
+      const expEntry = exploring && exploreStack.length > 0 ? exploreStack[exploreStack.length - 1] : null;
+      const snap = expEntry || snapshots[activePly];
+      const evalBefore = expEntry ? expEntry.beforeEval : (activePly > 0 ? positionEvals[activePly - 1] : null);
+      const curEval = expEntry ? expEntry.evalRes : positionEvals[activePly];
+      const revNow = expEntry
+        ? (expEntry.meta || (expEntry.label ? { label: expEntry.label, bestMove: expEntry.bestMoveBefore } : null))
+        : (activePly > 0 ? moveReviews[activePly] : null);
+
       const isError = revNow && ["Inaccuracy", "Mistake", "Miss", "Blunder"].includes(revNow.label);
-      const arrow = isError && evalBefore?.bestMove
-        ? bestMoveArrow(evalBefore.bestMove, "green")
-        : curEval?.bestMove
-          ? bestMoveArrow(curEval.bestMove, "cyan")
-          : [];
+      const showArrows = opts.engine && opts.bestMoveArrow;
+      const arrow = !showArrows
+        ? []
+        : isError && evalBefore?.bestMove
+          ? bestMoveArrow(evalBefore.bestMove, "green")
+          : curEval?.bestMove
+            ? bestMoveArrow(curEval.bestMove, "cyan")
+            : [];
 
       board.update({
         fen: snap.fen,
         orientation: flipped ? "b" : "w",
-        interactive: false,
+        interactive: true, // Always interactive so user can explore lines from any position!
+        allowedColor: "both",
         lastMove: snap.lastMove,
         arrows: arrow,
+        coordinates: opts.coordinates,
+        showDests: opts.legalMoveDots,
+        onMove: handleBoardMove,
       });
 
-      // Corner badge icon on the destination square of the shown move (correct when flipped!)
-      if (revNow && snap.lastMove?.to) {
-        board.setBadge(snap.lastMove.to, createLabelIconSvg(revNow.label, 24));
+      if (opts.moveLabels && revNow && snap.lastMove?.to) {
+        board.setBadge(snap.lastMove.to, createLabelIconSvg(revNow.label, 24), {
+          label: `Why ${revNow.label}?`,
+          onClick: () => {
+            showExplain = !showExplain;
+            updateUi();
+          },
+        });
       } else {
         board.setBadge(null, null);
       }
 
-      if (curEval) {
+      evalBar.element.hidden = !opts.evalBar;
+      updatePlayerBars(snap.captured || { byWhite: [], byBlack: [], advantage: 0 });
+
+      if (!opts.engine) {
+        evalBar.update(50, "Off");
+      } else if (curEval) {
         evalBar.update(scoreToWinChance(curEval.score), formatScore(curEval.score));
       } else {
         evalBar.update(50, "...");
       }
 
-      firstBtn.disabled = activePly === 0;
-      prevBtn.disabled = activePly === 0;
-      nextBtn.disabled = activePly === totalPositions - 1;
-      endBtn.disabled = activePly === totalPositions - 1;
-      counterEl.textContent = activePly === 0 ? "Starting position" : `Move ${activePly} / ${totalPositions - 1}`;
+      // Exploring banner
+      clear(exploringSlot);
+      if (exploring) {
+        exploringSlot.appendChild(
+          el(
+            "div",
+            { class: "exploring-bar" },
+            el("span", { class: "small", style: "font-weight: 700; color: var(--cyan-bright);", text: `Exploring: ${exploreStack.map((e) => e.san).join(" ")}` }),
+            el("button", { type: "button", class: "btn btn-sm btn-primary", text: "Back to game", onClick: exitExploring }),
+          ),
+        );
+      }
+
+      replay.syncButtons(exploring ? 0 : activePly, exploring ? 0 : Math.max(0, totalPositions - 1));
+      counterEl.textContent = exploring
+        ? `Exploring (+${exploreStack.length} move${exploreStack.length === 1 ? "" : "s"})`
+        : activePly === 0 ? "Starting position" : `Move ${activePly} / ${totalPositions - 1}`;
 
       updateSummary();
 
@@ -360,32 +658,57 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
       if (revNow) {
         detailSlot.appendChild(
           el(
-            "div",
-            { class: "row-between", style: "padding: 0.25rem 0;" },
+            "button",
+            {
+              type: "button",
+              class: "review-detail-btn",
+              "aria-expanded": String(showExplain),
+              onClick: () => {
+                showExplain = !showExplain;
+                updateUi();
+              },
+            },
             el(
-              "div",
+              "span",
               { class: "row" },
               createLabelIconSvg(revNow.label, 22),
               el("strong", { text: snap.san }),
               el("span", { class: `review-badge review-${revNow.label}`, text: revNow.label }),
             ),
-            el(
-              "span",
-              {
-                class: "small dim",
-                text: revNow.openingName
-                  ? revNow.openingName
-                  : revNow.bestMove
-                    ? `Best: ${revNow.bestMove}`
-                    : "",
-              },
-            ),
+            el("span", { class: "small dim", text: showExplain ? "Hide why" : "Why?" }),
           ),
         );
+        if (showExplain) {
+          const lineText = revNow.bestLineSan?.length
+            ? revNow.bestLineSan.join(" ")
+            : revNow.bestMoveSan || revNow.bestMove || "–";
+          detailSlot.appendChild(
+            el(
+              "div",
+              { class: "review-explain-card stack-sm", style: "gap: 0.3rem; margin-top: 0.3rem;" },
+              revNow.reason ? el("div", { text: revNow.reason }) : null,
+              revNow.evalBeforeStr || revNow.evalAfterStr
+                ? el("div", {
+                  class: "small muted",
+                  text: `Eval: ${revNow.evalBeforeStr || "?"} → ${revNow.evalAfterStr || "?"}`,
+                })
+                : null,
+              revNow.bestMoveSan || revNow.bestMove
+                ? el("div", {
+                  class: "small muted",
+                  text: `Best move: ${revNow.bestMoveSan || revNow.bestMove}`,
+                })
+                : null,
+              revNow.bestLineSan?.length
+                ? el("div", { class: "small dim", text: `Line: ${lineText}` })
+                : null,
+            ),
+          );
+        }
+      } else if (exploring) {
+        detailSlot.appendChild(el("div", { class: "small dim", text: "Analyzing tried move..." }));
       } else if (curEval?.bestMove) {
-        detailSlot.appendChild(
-          el("div", { class: "small dim", style: "padding: 0.25rem 0;", text: `Best move: ${curEval.bestMove}` }),
-        );
+        detailSlot.appendChild(el("div", { class: "small dim", text: `Best move: ${curEval.bestMove}` }));
       }
 
       clear(movesSlot);
@@ -400,7 +723,7 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
             continue;
           }
           const r = moveReviews[sideSnap.ply];
-          const isActive = activePly === sideSnap.ply;
+          const isActive = !exploring && activePly === sideSnap.ply;
           const btn = el(
             "button",
             {
@@ -412,7 +735,7 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
               "span",
               { class: "row", style: "gap: 0.28rem; flex-wrap: nowrap;" },
               el("span", { text: sideSnap.san }),
-              r ? createLabelIconSvg(r.label, 14) : null,
+              opts.moveLabels && r ? createLabelIconSvg(r.label, 14) : null,
             ),
           );
           if (isActive) activeBtn = btn;
@@ -420,13 +743,28 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
         }
       }
       movesSlot.appendChild(list);
-      if (activeBtn) activeBtn.scrollIntoView({ block: "nearest", behavior: "auto" });
+      if (activeBtn) scrollListToItem(list, activeBtn);
     }
+
+    const optionsMenu = createGameOptionsMenu({
+      mode: "engine",
+      profile,
+      onChange: (next) => {
+        const engineTurnedOn = !opts.engine && next.engine;
+        opts = next;
+        if (!opts.engine) {
+          if (exploreEngine) exploreEngine.stop();
+        } else if (engineTurnedOn && exploring && exploreStack.length > 0) {
+          analyzeExploreEntry(exploreStack[exploreStack.length - 1]);
+        }
+        updateUi();
+      },
+    });
 
     const layout = el(
       "div",
       { class: "game-layout has-sidebar" },
-      el("div", { class: "board-shell" }, evalBar.element, board.element),
+      el("div", { class: "board-shell" }, evalBar.element, topBar, board.element, botBar),
       el(
         "div",
         { class: "card stack-sm" },
@@ -446,113 +784,198 @@ export function renderReview(container, gameId, { profile, isComputer = false } 
                 updateUi();
               },
             }),
-            createMuteButton(),
+            optionsMenu.element,
           ),
         ),
         el("div", { class: "small muted", text: `${whiteName} vs ${blackName} · ${formatResultLabel(game.result)}` }),
+        el("div", { class: "small dim", text: "Tip: move any piece on the board to try a line." }),
+        exploringSlot,
         detailSlot,
-        el("div", { class: "replay-controls" }, firstBtn, prevBtn, nextBtn, endBtn),
+        replay.element,
         el("div", { class: "row-between" }, counterEl, el("a", { href: backHref, class: "small", text: backText })),
         movesSlot,
       ),
     );
 
-    // Summary shown FIRST, right at the top of Game Review!
     clear(container);
     container.appendChild(el("div", { class: "stack" }, summarySlot, progressBox, layout));
+    syncProgressButtons();
     updateUi();
 
-    if (cachedReview) return;
+    // Two-stage deterministic analysis:
+    // Stage 1: Fixed depth 12, MultiPV 2, ucinewgame between positions (no time limits!)
+    // Stage 2: Re-check any Brilliant/Great/Mistake/Miss/Blunder candidate at depth 16!
+    function evaluateMoveAt(i, prev, cur, prevOppLoss) {
+      const movedByWhite = i % 2 === 1;
+      const beforeWin = movedByWhite ? scoreToWinChance(prev.score) : 100 - scoreToWinChance(prev.score);
+      const afterWin = movedByWhite ? scoreToWinChance(cur.score) : 100 - scoreToWinChance(cur.score);
+      const secondBestWin = prev.secondScore
+        ? (movedByWhite ? scoreToWinChance(prev.secondScore) : 100 - scoreToWinChance(prev.secondScore))
+        : null;
+      const loss = Math.max(0, beforeWin - afterWin);
+      const playedMove = snapshots[i].lastMove;
+      const playedUci = `${playedMove.from}${playedMove.to}`;
+      const isBestMove = Boolean(prev.bestMove && prev.bestMove.startsWith(playedUci));
+      const bookInfo = lookupBookMove(sanHistory.slice(0, i));
+      const legalMovesCount = new Chess(snapshots[i - 1].fen).moves().length;
+      const isSac = !bookInfo.isBook && verifySacrificeByPv(
+        snapshots[i - 1].fen,
+        playedMove.from,
+        playedMove.to,
+        cur.pv,
+      );
+      const label = classifyMove({
+        beforeWin,
+        afterWin,
+        secondBestWin,
+        isBestMove,
+        isBook: bookInfo.isBook,
+        isSacrifice: isSac,
+        prevOpponentLoss: prevOppLoss,
+        legalMovesCount,
+      });
+      const bestLineSan = pvToSan(snapshots[i - 1].fen, prev.pv, 6);
+      const bestMoveSan = bestLineSan[0] || (prev.bestMove ? pvToSan(snapshots[i - 1].fen, [prev.bestMove], 1)[0] : "") || prev.bestMove || "";
+      const gap = secondBestWin !== null ? Math.max(0, beforeWin - secondBestWin) : 0;
+      return {
+        label,
+        loss,
+        gap,
+        accuracy: bookInfo.isBook ? 100 : winLossToAccuracy(loss),
+        bestMove: prev.bestMove,
+        bestMoveSan,
+        bestLineSan,
+        evalBeforeStr: formatScore(prev.score),
+        evalAfterStr: formatScore(cur.score),
+        openingName: bookInfo.name,
+        reason: explainMoveLabel({ label, loss, gap, bestMoveSan, openingName: bookInfo.name }),
+        verifiedDepth: Math.min(prev.depth || REVIEW_SCAN_DEPTH, cur.depth || REVIEW_SCAN_DEPTH),
+      };
+    }
 
-    // Run deterministic MultiPV 2 Stockfish analysis (depth 10) once and cache!
-    try {
-      engine = createStockfish();
-      await engine.init();
+    async function runReviewAnalysis({ reset = false } = {}) {
+      if (disposed) return;
+      if (reviewEngine) {
+        reviewEngine.dispose();
+        reviewEngine = null;
+      }
+      if (reset) {
+        positionEvals = new Array(totalPositions).fill(null);
+        moveReviews = new Array(totalPositions).fill(null);
+        verifiedSet = new Set();
+        progressFill.style.width = "0%";
+      }
+      cancelled = false;
+      analysisStatus = "running";
+      syncProgressButtons();
+      updateSummary();
 
-      let prevOpponentLoss = 0;
+      try {
+        reviewEngine = createStockfish();
+        await reviewEngine.init();
+        const startedMs = performance.now();
 
-      for (let i = 0; i < totalPositions; i++) {
-        if (disposed || cancelled) break;
-        progressText.textContent = `Analyzing move ${i + 1} of ${totalPositions}...`;
-        progressFill.style.width = `${Math.round(((i + 1) / totalPositions) * 100)}%`;
+        for (let i = 0; i < totalPositions; i++) {
+          if (disposed || cancelled) break;
+          if (positionEvals[i] && (i === 0 || moveReviews[i])) continue;
 
-        // Yield to UI thread between positions so phones never freeze
-        await new Promise((r) => window.setTimeout(r, 0));
-        if (disposed || cancelled) break;
+          progressText.textContent = `Scanning position ${i + 1} of ${totalPositions} (depth ${REVIEW_SCAN_DEPTH})...`;
+          progressFill.style.width = `${Math.round(((i + 1) / totalPositions) * 80)}%`;
 
-        const res = await engine.analyze(snapshots[i].fen, { depth: REVIEW_DEPTH, multiPv: 2 });
-        if (disposed || cancelled || !res) break;
-        positionEvals[i] = res;
+          await new Promise((r) => window.setTimeout(r, 0));
+          if (disposed || cancelled) break;
 
-        if (i > 0 && positionEvals[i - 1]) {
-          const prev = positionEvals[i - 1];
-          const movedByWhite = i % 2 === 1;
-          const beforeWin = movedByWhite
-            ? scoreToWinChance(prev.score)
-            : 100 - scoreToWinChance(prev.score);
-          const afterWin = movedByWhite
-            ? scoreToWinChance(res.score)
-            : 100 - scoreToWinChance(res.score);
-          const secondBestWin = prev.secondScore
-            ? movedByWhite
-              ? scoreToWinChance(prev.secondScore)
-              : 100 - scoreToWinChance(prev.secondScore)
-            : null;
-          const loss = Math.max(0, beforeWin - afterWin);
-          const playedMove = snapshots[i].lastMove;
-          const playedUci = `${playedMove.from}${playedMove.to}`;
-          const isBestMove = Boolean(prev.bestMove && prev.bestMove.startsWith(playedUci));
+          if (!positionEvals[i]) {
+            const res = await reviewEngine.analyze(snapshots[i].fen, {
+              depth: REVIEW_SCAN_DEPTH,
+              multiPv: 2,
+              clearState: true,
+            });
+            if (disposed || cancelled || !res?.completed) break;
+            positionEvals[i] = res;
+          }
 
-          const bookInfo = lookupBookMove(sanHistory.slice(0, i));
-          const beforeChess = new Chess(snapshots[i - 1].fen);
-          const legalMovesCount = beforeChess.moves().length;
-          const isSacrifice = !bookInfo.isBook && isMaterialSacrifice(
-            snapshots[i - 1].fen,
-            playedMove.from,
-            playedMove.to,
-            undefined,
-          );
-
-          const label = classifyMove({
-            beforeWin,
-            afterWin,
-            secondBestWin,
-            isBestMove,
-            isBook: bookInfo.isBook,
-            isSacrifice,
-            prevOpponentLoss,
-            legalMovesCount,
-          });
-
-          moveReviews[i] = {
-            label,
-            loss,
-            accuracy: bookInfo.isBook ? 100 : winLossToAccuracy(loss),
-            bestMove: prev.bestMove,
-            openingName: bookInfo.name,
-          };
-
-          prevOpponentLoss = bookInfo.isBook ? 0 : loss;
+          if (i > 0 && positionEvals[i - 1] && positionEvals[i]) {
+            const prevOppLoss = i > 1 && moveReviews[i - 1] && moveReviews[i - 1].label !== "Book"
+              ? moveReviews[i - 1].loss
+              : 0;
+            moveReviews[i] = evaluateMoveAt(i, positionEvals[i - 1], positionEvals[i], prevOppLoss);
+          }
+          updateUi();
         }
-        updateUi();
-      }
 
-      if (!disposed && !cancelled) {
-        setCachedReview(reviewCacheKey, { positionEvals, moveReviews });
-        progressText.textContent = "Review complete! Use arrow keys or click moves.";
-        cancelBtn.hidden = true;
-      }
-    } catch (err) {
-      if (!disposed) {
-        progressText.textContent = `Engine error: ${err.message || "could not finish review."}`;
-        cancelBtn.hidden = true;
-      }
-    } finally {
-      if (engine) {
-        engine.dispose();
-        engine = null;
+        // Stage 2: Deep re-check (depth 16) for Brilliant, Great, Mistake, Miss, Blunder candidates!
+        if (!disposed && !cancelled) {
+          const candidates = [];
+          for (let i = 1; i < totalPositions; i++) {
+            if (moveReviews[i] && needsHighDepthRecheck(moveReviews[i].label) && !verifiedSet.has(i)) {
+              candidates.push(i);
+            }
+          }
+
+          let verifiedCount = 0;
+          for (const i of candidates) {
+            if (disposed || cancelled) break;
+            verifiedCount++;
+            progressText.textContent = `Double-checking key move ${verifiedCount}/${candidates.length} at depth ${REVIEW_VERIFY_DEPTH}...`;
+            progressFill.style.width = `${80 + Math.round((verifiedCount / Math.max(1, candidates.length)) * 20)}%`;
+
+            await new Promise((r) => window.setTimeout(r, 0));
+            if (disposed || cancelled) break;
+
+            const prevDeep = await reviewEngine.analyze(snapshots[i - 1].fen, {
+              depth: REVIEW_VERIFY_DEPTH,
+              multiPv: 2,
+              clearState: true,
+            });
+            if (disposed || cancelled || !prevDeep?.completed) break;
+            const curDeep = await reviewEngine.analyze(snapshots[i].fen, {
+              depth: REVIEW_VERIFY_DEPTH,
+              multiPv: 2,
+              clearState: true,
+            });
+            if (disposed || cancelled || !curDeep?.completed) break;
+
+            positionEvals[i - 1] = prevDeep;
+            positionEvals[i] = curDeep;
+            const prevLoss = i > 1 && moveReviews[i - 1] && moveReviews[i - 1].label !== "Book"
+              ? moveReviews[i - 1].loss
+              : 0;
+            moveReviews[i] = evaluateMoveAt(i, prevDeep, curDeep, prevLoss);
+            verifiedSet.add(i);
+            updateUi();
+          }
+        }
+
+        if (!disposed && !cancelled) {
+          const elapsedSec = ((performance.now() - startedMs) / 1000).toFixed(1);
+          analysisStatus = "complete";
+          setCachedReview(reviewCacheKey, {
+            positionEvals: positionEvals.slice(),
+            moveReviews: moveReviews.slice(),
+          });
+          progressFill.style.width = "100%";
+          progressText.textContent = `Review complete in ${elapsedSec}s! Move any piece to explore.`;
+          syncProgressButtons();
+          updateSummary();
+        }
+      } catch (err) {
+        if (!disposed && !cancelled) {
+          analysisStatus = "error";
+          progressText.textContent = `Engine error: ${err.message || "could not finish review."}`;
+          syncProgressButtons();
+          updateSummary();
+        }
+      } finally {
+        if (reviewEngine) {
+          reviewEngine.dispose();
+          reviewEngine = null;
+        }
       }
     }
+
+    if (cachedReview) return;
+    runReviewAnalysis({ reset: false });
   })();
 
   return cleanup;

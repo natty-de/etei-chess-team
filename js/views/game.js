@@ -1,6 +1,7 @@
-import { createBoard } from "../board.js";
+import { askPromotion, createBoard } from "../board.js";
+import { isChallengeExpired } from "../challenge-notifier.js";
 import { buildReplaySnapshots, loadChess, pairMoves } from "../chess-engine.js";
-import { createMuteButton } from "../components.js";
+import { createCapturedStrip, createReplayController } from "../components.js";
 import {
   alertBox,
   clear,
@@ -13,6 +14,7 @@ import {
   formatResultLabel,
   formatTimeControl,
   loadingState,
+  scrollListToItem,
   shortResult,
 } from "../dom.js";
 import {
@@ -22,6 +24,8 @@ import {
   downloadBoardPng,
   downloadFile,
 } from "../export.js";
+import { createGameOptionsMenu, getStoredGameOptions } from "../game-options.js";
+import { showGameOverModal } from "../game-over-modal.js";
 import { playSound } from "../sound.js";
 import {
   fetchGameById,
@@ -56,6 +60,8 @@ export function renderGame(container, gameId, { profile }) {
   let flipped = false;
   let boardEntryMode = "moves"; // 'moves' | 'result' (on-board challenger)
   let resultOnlyPick = "1-0";
+  let playOpts = getStoredGameOptions("play");
+  let pendingConfirmMove = null; // { from, to, promotion, move, nextFen } | null
 
   // Persistent board shell references (so board NEVER rebuilds on moves/events/ticks)
   let shell = null;
@@ -65,6 +71,7 @@ export function renderGame(container, gameId, { profile }) {
   let lastMovesKey = "";
   let lastHeaderKey = "";
   let lastBarKey = "";
+  let gameOverPopupShown = false;
 
   const idNum = Number(gameId);
   if (!Number.isInteger(idNum) || idNum <= 0) {
@@ -162,18 +169,36 @@ export function renderGame(container, gameId, { profile }) {
     if (nextMs && nextMs >= lastAppliedUpdatedAtMs) lastAppliedUpdatedAtMs = nextMs;
     lastAppliedSignature = nextSig;
 
-    if (fromRealtime && prevGame) {
-      if (prevGame.status === "active" && nextGame.status === "finished") {
-        playSound("end");
-      } else if (prevGame.fen !== nextGame.fen && nextGame.pgn) {
-        playMoveSoundFromPgn(nextGame.pgn, nextGame.fen);
-      }
+    if (
+      prevGame &&
+      (prevGame.status === "active" || prevGame.status === "awaiting_confirmation") &&
+      nextGame.status === "finished"
+    ) {
+      if (fromRealtime) playSound("end");
+      maybeShowGameOverPopup(nextGame);
+    } else if (fromRealtime && prevGame && prevGame.fen !== nextGame.fen && nextGame.pgn) {
+      playMoveSoundFromPgn(nextGame.pgn, nextGame.fen);
     }
     return true;
   }
 
+  function maybeShowGameOverPopup(game) {
+    if (gameOverPopupShown || disposed || !game || game.status !== "finished") return;
+    gameOverPopupShown = true;
+    showGameOverModal({
+      profile,
+      result: game.result,
+      endReason: game.end_reason,
+      whiteName: nameOf(game.white_id),
+      blackName: nameOf(game.black_id),
+      pgn: game.pgn,
+      reviewHref: `#/game/${game.id}/review`,
+    });
+  }
+
   function disposeShell() {
     if (shell) {
+      if (shell.replay) shell.replay.destroy();
       shell.board.destroy();
       shell = null;
     }
@@ -460,11 +485,18 @@ export function renderGame(container, gameId, { profile }) {
     if (shell) return shell;
     nonBoardKind = null;
 
-    const board = createBoard({ interactive: false });
+    const board = createBoard({
+      interactive: false,
+      coordinates: playOpts.coordinates,
+      showDests: playOpts.legalMoveDots,
+      animationEnabled: playOpts.pieceAnimation,
+      autoQueen: playOpts.autoQueen,
+    });
     const topBarSlot = el("div");
     const bottomBarSlot = el("div");
     const headerBadges = el("div", { class: "row" });
     const statusEl = el("div", { style: "font-weight: 600;" });
+    const confirmMoveSlot = el("div");
     const alertSlot = el("div", { class: "stack-sm" });
     const modeControlsSlot = el("div", { class: "stack-sm" });
     const counterEl = el("span", { class: "small muted" });
@@ -474,14 +506,10 @@ export function renderGame(container, gameId, { profile }) {
     const whiteClockEl = el("span", { class: "clock" });
     const blackClockEl = el("span", { class: "clock" });
 
-    const firstBtn = el("button", { type: "button", class: "btn btn-sm", text: "« Start", onClick: () => stepPly(0, true) });
-    const prevBtn = el("button", { type: "button", class: "btn btn-sm", text: "‹ Back", onClick: () => stepPly(-1) });
-    const nextBtn = el("button", { type: "button", class: "btn btn-sm", text: "Forward ›", onClick: () => stepPly(1) });
-    const endBtn = el("button", {
-      type: "button",
-      class: "btn btn-sm",
-      text: "End »",
-      onClick: () => stepPly(Math.max(0, lastSnapshots.length - 1), true),
+    const replay = createReplayController({
+      getPly: () => getActivePly(lastSnapshots),
+      getMaxPly: () => Math.max(0, lastSnapshots.length - 1),
+      onStep: (val, isAbsolute) => stepPly(val, isAbsolute),
     });
 
     const flipBtn = el("button", {
@@ -494,6 +522,21 @@ export function renderGame(container, gameId, { profile }) {
       },
     });
 
+    const optionsMenu = createGameOptionsMenu({
+      mode: "play",
+      profile,
+      onChange: (next) => {
+        playOpts = next;
+        if (!playOpts.moveConfirmation && pendingConfirmMove) {
+          pendingConfirmMove = null;
+        }
+        if (!playOpts.premoves) {
+          board.cancelPremove();
+        }
+        syncView();
+      },
+    });
+
     const exportBar = buildExportBar(() => {
       const ply = getActivePly(lastSnapshots);
       return lastSnapshots[ply] || null;
@@ -502,22 +545,24 @@ export function renderGame(container, gameId, { profile }) {
     const sidebar = el(
       "div",
       { class: "card stack-sm" },
-      // 1. Consistent Header (badges + Flip + Sound)
+      // 1. Consistent Header (badges + Flip + Play Options gear)
       el(
         "div",
         { class: "row-between" },
         headerBadges,
-        el("div", { class: "row" }, flipBtn, createMuteButton()),
+        el("div", { class: "row" }, flipBtn, optionsMenu.element),
       ),
       // 2. Status line
       statusEl,
+      // 2b. Move confirmation bar (only when Move Confirmation is ON)
+      confirmMoveSlot,
       // 3. Alerts / negotiations
       alertSlot,
       // 4. Mode-specific buttons (online: draw/abort/resign; board: undo/save result/resign; finished: review)
       modeControlsSlot,
       el("div", { class: "divider" }),
       // 5. Consistent Replay controls
-      el("div", { class: "replay-controls" }, firstBtn, prevBtn, nextBtn, endBtn),
+      replay.element,
       el("div", { class: "row-between" }, counterEl),
       // 6. Consistent Clickable Move List
       movesSlot,
@@ -544,12 +589,10 @@ export function renderGame(container, gameId, { profile }) {
       bottomBarSlot,
       headerBadges,
       statusEl,
+      confirmMoveSlot,
       alertSlot,
       modeControlsSlot,
-      firstBtn,
-      prevBtn,
-      nextBtn,
-      endBtn,
+      replay,
       counterEl,
       movesSlot,
       backLink,
@@ -559,23 +602,34 @@ export function renderGame(container, gameId, { profile }) {
     return shell;
   }
 
-  function makePlayerBar(playerId, color, isTurn, showClock) {
+  function makePlayerBar(playerId, color, isTurn, showClock, capturedInfo) {
     const right = showClock
       ? color === "w" ? shell.whiteClockEl : shell.blackClockEl
       : isTurn ? el("span", { class: "badge badge-cyan", text: "Turn" }) : null;
+
+    const pieces = color === "w" ? capturedInfo?.byWhite : capturedInfo?.byBlack;
+    const oppColor = color === "w" ? "b" : "w";
+    const adv = capturedInfo
+      ? (color === "w" ? (capturedInfo.advantage > 0 ? capturedInfo.advantage : 0) : (capturedInfo.advantage < 0 ? -capturedInfo.advantage : 0))
+      : 0;
 
     return el(
       "div",
       { class: `player-bar${isTurn ? " turn" : ""}` },
       el(
         "div",
-        { class: "player-bar-name" },
-        el("span", { class: `color-dot ${color}` }),
-        el("a", {
-          href: `#/player/${playerId}`,
-          style: "color: var(--text);",
-          text: nameOf(playerId),
-        }),
+        { class: "player-bar-left" },
+        el(
+          "div",
+          { class: "player-bar-name" },
+          el("span", { class: `color-dot ${color}` }),
+          el("a", {
+            href: `#/player/${playerId}`,
+            style: "color: var(--text);",
+            text: nameOf(playerId),
+          }),
+        ),
+        createCapturedStrip(pieces || [], oppColor, adv),
       ),
       right,
     );
@@ -616,7 +670,8 @@ export function renderGame(container, gameId, { profile }) {
     }
     shell.movesSlot.appendChild(list);
     if (activeBtn) {
-      activeBtn.scrollIntoView({ block: "nearest", behavior: "auto" });
+      // Scroll strictly inside move list container (never scrolls the page!)
+      scrollListToItem(list, activeBtn);
     }
   }
 
@@ -652,28 +707,128 @@ export function renderGame(container, gameId, { profile }) {
     }
 
     // Update the ONE persistent Chessground instance in place (no blink, smooth animation!)
+    const canPremoveNow = Boolean(
+      playOpts.premoves &&
+      game.status === "active" &&
+      game.mode === "online" &&
+      isParticipant &&
+      viewingLatest &&
+      myColor &&
+      myColor !== turn &&
+      !busy,
+    );
+
+    // Clear stale move confirmation if board state changed
+    if (pendingConfirmMove && (game.status !== "active" || !viewingLatest || pendingConfirmMove.fromFen !== game.fen)) {
+      pendingConfirmMove = null;
+    }
+
+    const displayFen = pendingConfirmMove ? pendingConfirmMove.nextFen : activeSnap.fen;
+    const displayLastMove = pendingConfirmMove
+      ? { from: pendingConfirmMove.from, to: pendingConfirmMove.to }
+      : activeSnap.lastMove;
+
     s.board.update({
-      fen: activeSnap.fen,
+      fen: displayFen,
       orientation,
-      interactive,
+      interactive: interactive && !pendingConfirmMove,
       allowedColor,
-      lastMove: activeSnap.lastMove,
-      onMove: (mv) => sendOptimisticMove(mv),
+      lastMove: displayLastMove,
+      coordinates: playOpts.coordinates,
+      showDests: playOpts.legalMoveDots,
+      animationEnabled: playOpts.pieceAnimation,
+      autoQueen: playOpts.autoQueen,
+      allowPremoves: canPremoveNow,
+      premoveColor: canPremoveNow ? myColor : null,
+      onMove: (mv) => {
+        if (playOpts.moveConfirmation && game.mode === "online") {
+          pendingConfirmMove = { ...mv, fromFen: game.fen };
+          syncView();
+          return;
+        }
+        sendOptimisticMove(mv);
+      },
     });
 
-    // Update player bars only when orientation/turn/clock-presence/names change
+    // Move confirmation bar
+    clear(s.confirmMoveSlot);
+    if (pendingConfirmMove) {
+      s.confirmMoveSlot.appendChild(
+        el(
+          "div",
+          { class: "confirm-move-bar" },
+          el("span", {
+            class: "small",
+            style: "font-weight: 700;",
+            text: `Confirm ${pendingConfirmMove.move?.san || `${pendingConfirmMove.from}-${pendingConfirmMove.to}`}?`,
+          }),
+          el(
+            "div",
+            { class: "row" },
+            el("button", {
+              type: "button",
+              class: "btn btn-sm btn-primary",
+              text: "Confirm",
+              onClick: () => {
+                const mv = pendingConfirmMove;
+                pendingConfirmMove = null;
+                sendOptimisticMove(mv);
+              },
+            }),
+            el("button", {
+              type: "button",
+              class: "btn btn-sm btn-ghost",
+              text: "Cancel",
+              onClick: () => {
+                pendingConfirmMove = null;
+                syncView();
+              },
+            }),
+          ),
+        ),
+      );
+    }
+
+    // Execute queued premove strictly if legal now that our turn has arrived!
+    if (interactive && game.mode === "online" && myColor === turn && !pendingConfirmMove) {
+      const premove = s.board.consumePremoveIfLegal();
+      if (premove) {
+        if (premove.needsPromoChoice) {
+          askPromotion(myColor).then((promo) => {
+            if (!disposed && promo && currentGame && currentGame.fen === game.fen) {
+              const c = loadChess(currentGame.pgn, currentGame.fen);
+              const applied = c.move({ from: premove.from, to: premove.to, promotion: promo });
+              if (applied) {
+                sendOptimisticMove({
+                  from: premove.from,
+                  to: premove.to,
+                  promotion: promo,
+                  move: applied,
+                  nextFen: c.fen(),
+                });
+              }
+            }
+          });
+        } else {
+          sendOptimisticMove(premove);
+        }
+      }
+    }
+
+    // Update player bars (including captured pieces & +N at the shown ply!)
     const topId = orientation === "w" ? game.black_id : game.white_id;
     const topColor = orientation === "w" ? "b" : "w";
     const bottomId = orientation === "w" ? game.white_id : game.black_id;
     const bottomColor = orientation === "w" ? "w" : "b";
-    const barKey = `${orientation}|${game.status}|${turn}|${hasClock}|${nameOf(topId)}|${nameOf(bottomId)}`;
+    const capKey = `${activePly}:${activeSnap.captured?.byWhite.join("")}|${activeSnap.captured?.byBlack.join("")}|${activeSnap.captured?.advantage}`;
+    const barKey = `${orientation}|${game.status}|${turn}|${hasClock}|${nameOf(topId)}|${nameOf(bottomId)}|${capKey}`;
     if (barKey !== lastBarKey) {
       lastBarKey = barKey;
       clear(s.topBarSlot);
       clear(s.bottomBarSlot);
       const liveTurn = game.status === "active";
-      s.topBarSlot.appendChild(makePlayerBar(topId, topColor, liveTurn && turn === topColor, hasClock));
-      s.bottomBarSlot.appendChild(makePlayerBar(bottomId, bottomColor, liveTurn && turn === bottomColor, hasClock));
+      s.topBarSlot.appendChild(makePlayerBar(topId, topColor, liveTurn && turn === topColor, hasClock, activeSnap.captured));
+      s.bottomBarSlot.appendChild(makePlayerBar(bottomId, bottomColor, liveTurn && turn === bottomColor, hasClock, activeSnap.captured));
     }
 
     // Header badges
@@ -704,7 +859,7 @@ export function renderGame(container, gameId, { profile }) {
       statusText = `Awaiting confirmation: ${formatResultLabel(game.result)}`;
       statusHighlight = true;
     } else if (!viewingLatest) {
-      statusText = `Viewing move ${activePly} of ${maxPly} — press End » to return live.`;
+      statusText = `Viewing move ${activePly} of ${maxPly} — press End to return live.`;
     } else if (game.mode === "online") {
       if (myColor === turn) {
         statusHighlight = true;
@@ -725,10 +880,7 @@ export function renderGame(container, gameId, { profile }) {
     s.statusEl.style.color = statusHighlight ? "var(--cyan-bright)" : "var(--text)";
 
     // Navigation buttons + counter
-    s.firstBtn.disabled = activePly === 0;
-    s.prevBtn.disabled = activePly === 0;
-    s.nextBtn.disabled = activePly === maxPly;
-    s.endBtn.disabled = activePly === maxPly;
+    s.replay.syncButtons(activePly, maxPly);
     s.counterEl.textContent = maxPly === 0 ? "Starting position" : `Move ${activePly} / ${maxPly}`;
 
     // Back link
@@ -1185,6 +1337,7 @@ export function renderGame(container, gameId, { profile }) {
     const isChallenger = profile?.id === game.challenger_id;
     const otherId = game.white_id === profile?.id ? game.black_id : game.white_id;
     const tc = formatTimeControl(game.time_initial_ms, game.time_increment_ms);
+    const expired = isChallengeExpired(game);
 
     clear(container);
     container.appendChild(
@@ -1195,27 +1348,36 @@ export function renderGame(container, gameId, { profile }) {
         el(
           "div",
           { class: "card stack" },
-          el("div", { class: "row-between" }, el("h1", { text: "Challenge" }), el("span", { class: "badge", text: "Pending" })),
-          el("p", {
-            style: "margin: 0;",
-            text: isChallenger
-              ? `You challenged ${nameOf(otherId)} (${formatMode(game.mode)}${tc ? `, ${tc}` : game.mode === "online" ? ", no timer" : ""}).`
-              : `${nameOf(game.challenger_id)} challenged you (${formatMode(game.mode)}${tc ? `, ${tc}` : game.mode === "online" ? ", no timer" : ""}).`,
-          }),
-          el("p", { class: "small dim", style: "margin: 0;", text: "Colors will be assigned randomly when accepted." }),
-          isChallenger
-            ? el(
-              "div",
-              { class: "row" },
-              el("button", { type: "button", class: "btn btn-danger", text: "Cancel challenge", onClick: () => runAction({ action: "cancel", game_id: game.id }) }),
-              el("a", { href: "#/play", class: "btn btn-ghost", text: "Back to Play" }),
-            )
-            : el(
-              "div",
-              { class: "row" },
-              el("button", { type: "button", class: "btn btn-primary", text: "Accept", onClick: () => runAction({ action: "accept", game_id: game.id }) }),
-              el("button", { type: "button", class: "btn btn-ghost", text: "Decline", onClick: () => runAction({ action: "decline", game_id: game.id }) }),
-            ),
+          el(
+            "div",
+            { class: "row-between" },
+            el("h1", { text: "Challenge" }),
+            el("span", { class: expired ? "badge badge-danger" : "badge", text: expired ? "Expired" : "Pending" }),
+          ),
+          expired
+            ? alertBox("This challenge has expired (10 minute limit).", "warn")
+            : el("p", {
+              style: "margin: 0;",
+              text: isChallenger
+                ? `You challenged ${nameOf(otherId)} (${formatMode(game.mode)}${tc ? `, ${tc}` : game.mode === "online" ? ", no timer" : ""}).`
+                : `${nameOf(game.challenger_id)} challenged you (${formatMode(game.mode)}${tc ? `, ${tc}` : game.mode === "online" ? ", no timer" : ""}).`,
+            }),
+          expired ? null : el("p", { class: "small dim", style: "margin: 0;", text: "Colors will be assigned randomly when accepted." }),
+          expired
+            ? el("div", { class: "row" }, el("a", { href: "#/play", class: "btn btn-ghost", text: "Back to Play" }))
+            : isChallenger
+              ? el(
+                "div",
+                { class: "row" },
+                el("button", { type: "button", class: "btn btn-danger", text: "Cancel challenge", onClick: () => runAction({ action: "cancel", game_id: game.id }) }),
+                el("a", { href: "#/play", class: "btn btn-ghost", text: "Back to Play" }),
+              )
+              : el(
+                "div",
+                { class: "row" },
+                el("button", { type: "button", class: "btn btn-primary", text: "Accept", onClick: () => runAction({ action: "accept", game_id: game.id }) }),
+                el("button", { type: "button", class: "btn btn-ghost", text: "Decline", onClick: () => runAction({ action: "decline", game_id: game.id }) }),
+              ),
         ),
       ),
     );

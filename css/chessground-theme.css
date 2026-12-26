@@ -20,20 +20,26 @@
   height: 100% !important;
 }
 
-/* Crisp SVG checkerboard matching our cyan / black / white palette */
+/* Pure CSS checkerboard using theme variables — updates instantly on theme change.
+   CSS conic-gradient 0–90deg is top-right (b8 = dark), 90–180deg is bottom-right (b7 = light),
+   180–270deg is bottom-left (a7 = dark), 270–360deg is top-left (a8 = light).
+   Tiled 4x4 (25% 25%) => a8 light, h8 dark, a1 dark, h1 light in both orientations! */
 .cg-wrap cg-board {
   background-color: var(--sq-dark);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8' shape-rendering='crispEdges'%3E%3Crect width='8' height='8' fill='%2325414c'/%3E%3Cpath fill='%23d7e7eb' d='M0 0h1v1H0zM2 0h1v1H2zM4 0h1v1H4zM6 0h1v1H6zM1 1h1v1H1zM3 1h1v1H3zM5 1h1v1H5zM7 1h1v1H7zM0 2h1v1H0zM2 2h1v1H2zM4 2h1v1H4zM6 2h1v1H6zM1 3h1v1H1zM3 3h1v1H3zM5 3h1v1H5zM7 3h1v1H7zM0 4h1v1H0zM2 4h1v1H2zM4 4h1v1H4zM6 4h1v1H6zM1 5h1v1H1zM3 5h1v1H3zM5 5h1v1H5zM7 5h1v1H7zM0 6h1v1H0zM2 6h1v1H2zM4 6h1v1H4zM6 6h1v1H6zM1 7h1v1H1zM3 7h1v1H3zM5 7h1v1H5zM7 7h1v1H7z'/%3E%3C/svg%3E");
-  background-size: 100% 100%;
+  background-image: repeating-conic-gradient(
+    var(--sq-dark) 0% 25%,
+    var(--sq-light) 0% 50%
+  );
+  background-size: 25% 25%;
 }
 
-/* Highlights */
+/* Highlights (follow user's accent theme automatically) */
 cg-board square.last-move {
-  background-color: rgba(34, 211, 238, 0.36);
+  background-color: var(--last-move-bg, rgba(34, 211, 238, 0.36));
 }
 
 cg-board square.selected {
-  background-color: rgba(34, 211, 238, 0.56);
+  background-color: var(--selected-bg, rgba(34, 211, 238, 0.56));
 }
 
 cg-board square.check {
@@ -47,53 +53,112 @@ cg-board square.check {
 
 /* Legal move dots & capture rings */
 cg-board square.move-dest {
-  background: radial-gradient(rgba(7, 11, 15, 0.48) 18%, rgba(34, 211, 238, 0.72) 20%, transparent 26%);
+  background: radial-gradient(rgba(7, 11, 15, 0.48) 18%, var(--dest-ring, rgba(34, 211, 238, 0.78)) 20%, transparent 26%);
 }
 
 cg-board square.oc.move-dest {
-  background: radial-gradient(transparent 0%, transparent 74%, rgba(34, 211, 238, 0.78) 76%);
+  background: radial-gradient(transparent 0%, transparent 74%, var(--dest-ring, rgba(34, 211, 238, 0.8)) 76%);
 }
 
 cg-board square.move-dest:hover,
 cg-board square.oc.move-dest:hover {
-  background: rgba(34, 211, 238, 0.38);
+  background: var(--last-move-bg, rgba(34, 211, 238, 0.38));
 }
 
 cg-board square.current-premove {
-  background-color: rgba(8, 145, 178, 0.5);
+  background-color: var(--selected-bg, rgba(34, 211, 238, 0.5));
 }
 
-/* Coordinates */
+cg-board square.premove-dest {
+  background: radial-gradient(rgba(7, 11, 15, 0.35) 16%, var(--dest-ring, rgba(34, 211, 238, 0.72)) 18%, transparent 25%);
+}
+
+cg-board square.oc.premove-dest {
+  background: radial-gradient(transparent 0%, transparent 74%, var(--dest-ring, rgba(34, 211, 238, 0.75)) 76%);
+}
+
+/* Guaranteed instant hide/show for coordinates across every board & browser */
+.cg-board-wrap.hide-coords coords {
+  display: none !important;
+}
+
+/* Coordinates — reset Chessground base offsets (left: 24px / top: -20px) so every letter/number
+   sits squarely inside its own corner square in both White and Black orientations. */
 .cg-wrap coords {
   font-weight: 700;
   font-size: clamp(9px, 2.2vw, 11px);
-  color: rgba(215, 231, 235, 0.85);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+  line-height: 1;
+  opacity: 0.92;
+  color: var(--sq-coord-dark);
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
+  box-sizing: border-box;
 }
 
 .cg-wrap coords.ranks {
-  left: 3px;
-  top: 2px;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 12.5%;
+  height: 100%;
+  flex-flow: column-reverse;
+  text-align: left;
+}
+
+.cg-wrap coords.ranks.black {
+  flex-flow: column;
+}
+
+.cg-wrap coords.ranks coord {
+  flex: 1 1 12.5%;
+  transform: none;
+  padding: 2px 0 0 3px;
+  box-sizing: border-box;
 }
 
 .cg-wrap coords.files {
-  bottom: 1px;
-  right: 3px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  height: 12.5%;
+  flex-flow: row;
+  align-items: flex-end;
+  text-align: right;
+  text-transform: lowercase;
 }
 
+.cg-wrap coords.files.black {
+  flex-flow: row-reverse;
+}
+
+.cg-wrap coords.files coord {
+  flex: 1 1 12.5%;
+  padding: 0 3px 2px 0;
+  box-sizing: border-box;
+}
+
+/* White orientation: a1,c1,e1,g1 and a1,a3,a5,a7 (odd children) are DARK squares */
 .cg-wrap coords coord:nth-child(odd) {
-  color: #163039;
+  color: var(--sq-coord-dark);
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.28);
+}
+
+.cg-wrap coords coord:nth-child(even) {
+  color: var(--sq-coord-light);
   text-shadow: none;
 }
 
-.cg-wrap.orientation-black coords coord:nth-child(odd) {
-  color: rgba(215, 231, 235, 0.88);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+/* Black orientation: a8 (files odd) and h1 (ranks odd) are LIGHT squares */
+.cg-wrap.orientation-black coords coord:nth-child(odd),
+.cg-wrap coords.black coord:nth-child(odd) {
+  color: var(--sq-coord-light);
+  text-shadow: none;
 }
 
-.cg-wrap.orientation-black coords coord:nth-child(even) {
-  color: #163039;
-  text-shadow: none;
+.cg-wrap.orientation-black coords coord:nth-child(even),
+.cg-wrap coords.black coord:nth-child(even) {
+  color: var(--sq-coord-dark);
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.28);
 }
 
 /* Crisp dark/cyan piece contrast tweak */

@@ -1,13 +1,18 @@
 import { createBoard } from "../board.js";
 import { Chess, buildReplaySnapshots, pairMoves } from "../chess-engine.js";
 import {
+  bestMoveArrow,
   checkEngineLock,
-  createMuteButton,
+  createCapturedStrip,
+  createEvalBar,
+  createReplayController,
   renderEngineLockedView,
 } from "../components.js";
-import { clear, confirmDialog, el, loadingState } from "../dom.js";
-import { createStockfish } from "../engine.js";
+import { clear, confirmDialog, el, loadingState, scrollListToItem } from "../dom.js";
+import { createStockfish, formatScore, scoreToWinChance } from "../engine.js";
 import { buildGamePgn, copyText, downloadFile } from "../export.js";
+import { createGameOptionsMenu, getStoredGameOptions } from "../game-options.js";
+import { showGameOverModal } from "../game-over-modal.js";
 import { playSound } from "../sound.js";
 import { setPendingComputerReview } from "./review.js";
 
@@ -28,6 +33,11 @@ export function renderComputer(container, { profile }) {
 
   let disposed = false;
   let engine = null;
+  let evalEngine = null;
+  let evalRunId = 0;
+  let lastEvalRes = null;
+  let lastEvalFen = "";
+  let opts = getStoredGameOptions("engine");
   let playShell = null;
   let chess = new Chess();
   let humanColor = "w";
@@ -44,6 +54,7 @@ export function renderComputer(container, { profile }) {
 
   function disposePlayShell() {
     if (playShell) {
+      if (playShell.replay) playShell.replay.destroy();
       playShell.board.destroy();
       playShell = null;
     }
@@ -51,10 +62,15 @@ export function renderComputer(container, { profile }) {
 
   function cleanup() {
     disposed = true;
+    evalRunId++;
     document.removeEventListener("keydown", onKeyDown);
     if (engine) {
       engine.dispose();
       engine = null;
+    }
+    if (evalEngine) {
+      evalEngine.dispose();
+      evalEngine = null;
     }
     disposePlayShell();
   }
@@ -90,6 +106,18 @@ export function renderComputer(container, { profile }) {
       endText = "Draw by 50-move rule.";
     }
     playSound("end");
+    const wName = humanColor === "w" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
+    const bName = humanColor === "b" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
+    setPendingComputerReview({ pgn: chess.pgn(), result: gameResult || "*", whiteName: wName, blackName: bName });
+    showGameOverModal({
+      profile,
+      result: gameResult || "*",
+      endReason,
+      whiteName: wName,
+      blackName: bName,
+      pgn: chess.pgn(),
+      reviewHref: "#/computer/review",
+    });
     return true;
   }
 
@@ -252,9 +280,16 @@ export function renderComputer(container, { profile }) {
   function mountPlayShell() {
     disposePlayShell();
 
-    const board = createBoard({ interactive: true });
+    const evalBar = createEvalBar();
+    const board = createBoard({
+      interactive: true,
+      coordinates: opts.coordinates,
+      showDests: opts.legalMoveDots,
+    });
     const topNameEl = el("span", { class: "player-bar-name" });
+    const topCapSlot = el("div");
     const botNameEl = el("span", { class: "player-bar-name" });
+    const botCapSlot = el("div");
     const levelBadge = el("span", { class: "badge badge-cyan", text: `Level ${level}` });
     const statusEl = el("div", { style: "font-weight: 600;" });
     const undoBtn = el("button", {
@@ -288,6 +323,18 @@ export function renderComputer(container, { profile }) {
         endText = "You resigned.";
         playSound("end");
         syncPlaying();
+        const wName = humanColor === "w" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
+        const bName = humanColor === "b" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
+        setPendingComputerReview({ pgn: chess.pgn(), result: gameResult, whiteName: wName, blackName: bName });
+        showGameOverModal({
+          profile,
+          result: gameResult,
+          endReason,
+          whiteName: wName,
+          blackName: bName,
+          pgn: chess.pgn(),
+          reviewHref: "#/computer/review",
+        });
       },
     });
     const newGameBtn = el("button", {
@@ -327,18 +374,25 @@ export function renderComputer(container, { profile }) {
       },
     });
 
-    const firstBtn = el("button", { type: "button", class: "btn btn-sm", text: "« Start", onClick: () => stepPly(0, true) });
-    const prevBtn = el("button", { type: "button", class: "btn btn-sm", text: "‹ Back", onClick: () => stepPly(-1) });
-    const nextBtn = el("button", { type: "button", class: "btn btn-sm", text: "Forward ›", onClick: () => stepPly(1) });
-    const endBtn = el("button", {
-      type: "button",
-      class: "btn btn-sm",
-      text: "End »",
-      onClick: () => stepPly(Math.max(0, lastSnapshots.length - 1), true),
+    const replay = createReplayController({
+      getPly: () => getActivePly(lastSnapshots),
+      getMaxPly: () => Math.max(0, lastSnapshots.length - 1),
+      onStep: (val, isAbsolute) => stepPly(val, isAbsolute),
     });
     const counterEl = el("span", { class: "small muted" });
     const movesSlot = el("div");
     const copyFeedback = el("span", { class: "small", style: "color: var(--cyan-bright);" });
+
+    const optionsMenu = createGameOptionsMenu({
+      mode: "engine",
+      profile,
+      onChange: (next) => {
+        opts = next;
+        if (!opts.engine && evalEngine) evalEngine.stop();
+        syncPlaying();
+        if (opts.engine && (opts.evalBar || opts.bestMoveArrow)) runOptionalEval();
+      },
+    });
 
     const layout = el(
       "div",
@@ -346,18 +400,19 @@ export function renderComputer(container, { profile }) {
       el(
         "div",
         { class: "board-shell" },
-        el("div", { class: "player-bar" }, topNameEl),
+        evalBar.element,
+        el("div", { class: "player-bar" }, el("div", { class: "player-bar-left" }, topNameEl, topCapSlot)),
         board.element,
-        el("div", { class: "player-bar" }, botNameEl),
+        el("div", { class: "player-bar" }, el("div", { class: "player-bar-left" }, botNameEl, botCapSlot)),
       ),
       el(
         "div",
         { class: "card stack-sm" },
-        el("div", { class: "row-between" }, levelBadge, el("div", { class: "row" }, flipBtn, createMuteButton())),
+        el("div", { class: "row-between" }, levelBadge, el("div", { class: "row" }, flipBtn, optionsMenu.element)),
         statusEl,
         el("div", { class: "row" }, undoBtn, resignBtn, newGameBtn, reviewBtn),
         el("div", { class: "divider" }),
-        el("div", { class: "replay-controls" }, firstBtn, prevBtn, nextBtn, endBtn),
+        replay.element,
         counterEl,
         movesSlot,
         el("div", { class: "divider" }),
@@ -389,20 +444,45 @@ export function renderComputer(container, { profile }) {
     container.appendChild(layout);
 
     playShell = {
+      evalBar,
       board,
       topNameEl,
+      topCapSlot,
       botNameEl,
+      botCapSlot,
       statusEl,
       undoBtn,
       resignBtn,
       reviewBtn,
-      firstBtn,
-      prevBtn,
-      nextBtn,
-      endBtn,
+      replay,
       counterEl,
       movesSlot,
     };
+  }
+
+  async function runOptionalEval() {
+    if (disposed || !playShell || !opts.engine || (!opts.evalBar && !opts.bestMoveArrow)) return;
+    if (thinking) return;
+    const snapshots = buildReplaySnapshots(chess.pgn());
+    const snap = snapshots[getActivePly(snapshots)];
+    if (!snap) return;
+    if (snap.fen === lastEvalFen && lastEvalRes) {
+      playShell.evalBar.update(scoreToWinChance(lastEvalRes.score), formatScore(lastEvalRes.score));
+      playShell.board.setArrows(opts.bestMoveArrow && lastEvalRes.bestMove ? bestMoveArrow(lastEvalRes.bestMove, "cyan") : []);
+      return;
+    }
+    const runId = ++evalRunId;
+    if (!evalEngine) evalEngine = createStockfish();
+    try {
+      const res = await evalEngine.analyze(snap.fen, { depth: 10 });
+      if (disposed || runId !== evalRunId || !res || !playShell || !opts.engine) return;
+      lastEvalFen = snap.fen;
+      lastEvalRes = res;
+      playShell.evalBar.update(scoreToWinChance(res.score), formatScore(res.score));
+      playShell.board.setArrows(opts.bestMoveArrow && res.bestMove ? bestMoveArrow(res.bestMove, "cyan") : []);
+    } catch {
+      // ignore cancelled eval
+    }
   }
 
   function syncPlaying() {
@@ -417,6 +497,17 @@ export function renderComputer(container, { profile }) {
     const viewingLatest = activePly === maxPly;
     const canMove = !gameOver && !thinking && viewingLatest && chess.turn() === humanColor;
 
+    s.evalBar.element.hidden = !opts.evalBar;
+    if (!opts.engine) {
+      s.evalBar.update(50, "Off");
+    } else if (snap.fen === lastEvalFen && lastEvalRes) {
+      s.evalBar.update(scoreToWinChance(lastEvalRes.score), formatScore(lastEvalRes.score));
+    }
+
+    const arrows = opts.engine && opts.bestMoveArrow && snap.fen === lastEvalFen && lastEvalRes?.bestMove
+      ? bestMoveArrow(lastEvalRes.bestMove, "cyan")
+      : [];
+
     // Update Chessground in place — zero blink, smooth piece slide!
     s.board.update({
       fen: snap.fen,
@@ -424,6 +515,9 @@ export function renderComputer(container, { profile }) {
       interactive: canMove,
       allowedColor: humanColor,
       lastMove: snap.lastMove,
+      arrows,
+      coordinates: opts.coordinates,
+      showDests: opts.legalMoveDots,
       onMove: ({ from, to, promotion }) => {
         const played = chess.move(promotion ? { from, to, promotion } : { from, to });
         if (!played) return;
@@ -438,14 +532,38 @@ export function renderComputer(container, { profile }) {
       },
     });
 
+    if (opts.engine && (opts.evalBar || opts.bestMoveArrow) && !thinking && snap.fen !== lastEvalFen) {
+      runOptionalEval();
+    }
+
     const humanName = profile?.display_name || "You";
     const botName = `Stockfish Lv ${level}`;
+    const topIsWhite = flipped;
     s.topNameEl.textContent = flipped ? humanName : botName;
     s.botNameEl.textContent = flipped ? botName : humanName;
+    const cap = snap.captured || { byWhite: [], byBlack: [], advantage: 0 };
+    clear(s.topCapSlot);
+    clear(s.botCapSlot);
+    if (opts.capturedPieces) {
+      s.topCapSlot.appendChild(
+        createCapturedStrip(
+          topIsWhite ? cap.byWhite : cap.byBlack,
+          topIsWhite ? "b" : "w",
+          topIsWhite ? (cap.advantage > 0 ? cap.advantage : 0) : (cap.advantage < 0 ? -cap.advantage : 0),
+        ),
+      );
+      s.botCapSlot.appendChild(
+        createCapturedStrip(
+          topIsWhite ? cap.byBlack : cap.byWhite,
+          topIsWhite ? "w" : "b",
+          topIsWhite ? (cap.advantage < 0 ? -cap.advantage : 0) : (cap.advantage > 0 ? cap.advantage : 0),
+        ),
+      );
+    }
 
     let statusText;
     if (gameOver) statusText = endText;
-    else if (!viewingLatest) statusText = `Viewing move ${activePly} of ${maxPly} — press End » to keep playing.`;
+    else if (!viewingLatest) statusText = `Viewing move ${activePly} of ${maxPly} — press End to keep playing.`;
     else if (thinking) statusText = `Stockfish (Level ${level}) is thinking...`;
     else if (chess.inCheck()) statusText = "Your turn — check!";
     else statusText = "Your turn — drag or tap to move.";
@@ -456,10 +574,7 @@ export function renderComputer(container, { profile }) {
     s.undoBtn.disabled = thinking || maxPly === 0 || gameOver;
     s.resignBtn.disabled = gameOver;
     s.reviewBtn.hidden = !(gameOver && maxPly > 0);
-    s.firstBtn.disabled = activePly === 0;
-    s.prevBtn.disabled = activePly === 0;
-    s.nextBtn.disabled = activePly === maxPly;
-    s.endBtn.disabled = activePly === maxPly;
+    s.replay.syncButtons(activePly, maxPly);
     s.counterEl.textContent = maxPly === 0 ? "Starting position" : `Move ${activePly} / ${maxPly}`;
 
     clear(s.movesSlot);
@@ -488,7 +603,7 @@ export function renderComputer(container, { profile }) {
         }
       }
       s.movesSlot.appendChild(list);
-      if (activeBtn) activeBtn.scrollIntoView({ block: "nearest", behavior: "auto" });
+      if (activeBtn) scrollListToItem(list, activeBtn);
     }
   }
 

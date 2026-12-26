@@ -104,6 +104,7 @@ export function formatEndReason(reason) {
     aborted_timeout: "Aborted (24h inactive)",
     player_removed: "Cancelled (player removed)",
     discarded: "Discarded",
+    expired: "Expired",
     rejected_by_opponent: "Rejected by opponent",
   };
   return labels[reason] || "";
@@ -150,16 +151,40 @@ export function formatMode(mode) {
   return mode === "board" ? "On board" : "Online";
 }
 
+let activeModalClose = null;
+
+export function closeModal(value = null) {
+  if (activeModalClose) {
+    const fn = activeModalClose;
+    activeModalClose = null;
+    fn(value);
+  } else {
+    const root = document.getElementById("modal-root");
+    if (root) clear(root);
+  }
+}
+
 export function showModal({ title, message, bodyNode, buttons = [] }) {
   const root = document.getElementById("modal-root");
+  if (activeModalClose) {
+    const prev = activeModalClose;
+    activeModalClose = null;
+    prev(null);
+  }
   clear(root);
 
   return new Promise((resolve) => {
+    let settled = false;
     function close(value) {
+      if (settled) return;
+      settled = true;
+      if (activeModalClose === close) activeModalClose = null;
       document.removeEventListener("keydown", onKey);
       clear(root);
       resolve(value);
     }
+
+    activeModalClose = close;
 
     function onKey(e) {
       if (e.key === "Escape") close(null);
@@ -231,4 +256,20 @@ export function loadingState(text = "Loading...") {
 
 export function alertBox(text, kind = "info") {
   return el("div", { class: `alert alert-${kind}`, text });
+}
+
+/**
+ * Scrolls ONLY inside `listEl` (never scrolls the page or window!).
+ */
+export function scrollListToItem(listEl, activeEl) {
+  if (!listEl || !activeEl) return;
+  const itemTop = activeEl.offsetTop - listEl.offsetTop;
+  const itemBottom = itemTop + activeEl.offsetHeight;
+  const viewTop = listEl.scrollTop;
+  const viewBottom = viewTop + listEl.clientHeight;
+  if (itemTop < viewTop) {
+    listEl.scrollTop = Math.max(0, itemTop - 4);
+  } else if (itemBottom > viewBottom) {
+    listEl.scrollTop = itemBottom - listEl.clientHeight + 4;
+  }
 }

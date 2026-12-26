@@ -1,15 +1,17 @@
 import { createBoard } from "../board.js";
-import { Chess, INITIAL_FEN, pairMoves } from "../chess-engine.js";
+import { Chess, INITIAL_FEN, computeCapturedFromFen, pairMoves } from "../chess-engine.js";
 import {
   bestMoveArrow,
   checkEngineLock,
+  createCapturedStrip,
   createEvalBar,
-  createMuteButton,
+  createReplayController,
   renderEngineLockedView,
 } from "../components.js";
-import { alertBox, clear, el, loadingState } from "../dom.js";
+import { alertBox, clear, closeModal, el, loadingState, scrollListToItem, showModal } from "../dom.js";
 import { createStockfish, formatScore, scoreToWinChance } from "../engine.js";
 import { copyText } from "../export.js";
+import { createGameOptionsMenu, getStoredGameOptions } from "../game-options.js";
 import { playSound } from "../sound.js";
 
 export function renderAnalysis(container, { profile }) {
@@ -18,7 +20,7 @@ export function renderAnalysis(container, { profile }) {
 
   let disposed = false;
   let engine = null;
-  let engineOn = true;
+  let opts = getStoredGameOptions("engine");
   let board = null;
   let flipped = false;
   let analyzeRunId = 0;
@@ -43,9 +45,12 @@ export function renderAnalysis(container, { profile }) {
     }
   }
 
+  let replay = null;
+
   function cleanup() {
     disposed = true;
     analyzeRunId++;
+    if (replay) replay.destroy();
     document.removeEventListener("keydown", onKeyDown);
     if (engine) {
       engine.dispose();
@@ -69,27 +74,111 @@ export function renderAnalysis(container, { profile }) {
     }
 
     const evalBar = createEvalBar();
+    const topCapBar = el("div", { class: "player-bar" });
+    const botCapBar = el("div", { class: "player-bar" });
     const engineInfo = el("div", { class: "small muted", text: "Starting Stockfish..." });
     const msgSlot = el("div");
     const counterEl = el("span", { class: "small muted" });
     const movesSlot = el("div");
-    const fenInput = el("input", {
-      type: "text",
-      class: "input small",
-      placeholder: "Paste FEN...",
-    });
-    const pgnArea = el("textarea", {
-      class: "textarea small",
-      style: "min-height: 68px;",
-      placeholder: "Or paste PGN...",
+
+    board = createBoard({
+      interactive: true,
+      coordinates: opts.coordinates,
+      showDests: opts.legalMoveDots,
     });
 
-    board = createBoard({ interactive: true });
+    replay = createReplayController({
+      getPly: () => activePly,
+      getMaxPly: () => Math.max(0, snapshots.length - 1),
+      onStep: (val, isAbsolute) => goToPly(isAbsolute ? val : activePly + val, isAbsolute && val === 0),
+    });
 
-    const firstBtn = el("button", { type: "button", class: "btn btn-sm", text: "« Start", onClick: () => goToPly(0) });
-    const prevBtn = el("button", { type: "button", class: "btn btn-sm", text: "‹ Back", onClick: () => goToPly(activePly - 1) });
-    const nextBtn = el("button", { type: "button", class: "btn btn-sm", text: "Forward ›", onClick: () => goToPly(activePly + 1) });
-    const endBtn = el("button", { type: "button", class: "btn btn-sm", text: "End »", onClick: () => goToPly(snapshots.length - 1) });
+    function openLoadModal() {
+      const pasteInput = el("textarea", {
+        class: "textarea small",
+        style: "min-height: 110px;",
+        placeholder: "Paste a FEN or PGN here...",
+      });
+      const fileInput = el("input", {
+        type: "file",
+        accept: ".pgn,.fen,.txt,text/plain",
+        style: "display: none;",
+      });
+      const fileLabel = el("span", { class: "small dim", text: "Accepts .pgn, .fen, or .txt" });
+      const errSlot = el("div");
+
+      function loadFromText(rawText) {
+        const text = String(rawText || "").trim();
+        clear(errSlot);
+        if (!text) {
+          errSlot.appendChild(alertBox("Paste a FEN/PGN or choose a file first.", "error"));
+          return;
+        }
+        // Try FEN first if it looks like a single-line FEN string
+        if (!text.includes("\n") && text.split("/").length === 8) {
+          try {
+            const next = new Chess();
+            next.load(text);
+            baseFen = next.fen();
+            snapshots = [{ fen: baseFen, lastMove: null, san: null, ply: 0 }];
+            activePly = 0;
+            replay.stop();
+            clear(msgSlot);
+            closeModal(null);
+            sync();
+            return;
+          } catch {
+            // Fall through and try PGN
+          }
+        }
+        try {
+          const next = new Chess();
+          next.loadPgn(text);
+          loadSnapshotsFromChess(next, INITIAL_FEN);
+          replay.stop();
+          clear(msgSlot);
+          closeModal(null);
+          sync();
+        } catch {
+          errSlot.appendChild(alertBox("Could not parse as valid FEN or PGN.", "error"));
+        }
+      }
+
+      fileInput.addEventListener("change", async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        fileLabel.textContent = file.name;
+        const content = await file.text();
+        pasteInput.value = content;
+        loadFromText(content);
+      });
+
+      const uploadBtn = el("button", {
+        type: "button",
+        class: "btn btn-sm btn-ghost",
+        text: "Upload file (.pgn / .fen)",
+        onClick: () => fileInput.click(),
+      });
+      const loadBtn = el("button", {
+        type: "button",
+        class: "btn btn-primary btn-block",
+        text: "Load position / game",
+        onClick: () => loadFromText(pasteInput.value),
+      });
+
+      showModal({
+        title: "Load FEN or PGN",
+        bodyNode: el(
+          "div",
+          { class: "stack-sm", style: "margin-top: 0.6rem;" },
+          errSlot,
+          pasteInput,
+          el("div", { class: "row-between" }, uploadBtn, fileLabel, fileInput),
+          loadBtn,
+        ),
+        buttons: [{ label: "Close", value: null, class: "btn btn-ghost" }],
+      });
+    }
 
     function loadSnapshotsFromChess(chessInstance, initialFen = INITIAL_FEN) {
       const moves = chessInstance.history({ verbose: true });
@@ -119,7 +208,7 @@ export function renderAnalysis(container, { profile }) {
       if (!curSnap) return;
       const fen = curSnap.fen;
 
-      if (!engineOn) {
+      if (!opts.engine) {
         board.setArrows([]);
         engineInfo.textContent = "Engine paused.";
         evalBar.update(50, "Off");
@@ -133,7 +222,7 @@ export function renderAnalysis(container, { profile }) {
         engineInfo.textContent = cached.terminal
           ? `Game over · ${formatScore(cached.score)}`
           : `Depth ${cached.depth} · ${formatScore(cached.score)}${cached.bestMove ? ` · Best: ${cached.bestMove}` : ""}`;
-        board.setArrows(cached.bestMove ? bestMoveArrow(cached.bestMove, "cyan") : []);
+        board.setArrows(opts.bestMoveArrow && cached.bestMove ? bestMoveArrow(cached.bestMove, "cyan") : []);
         return;
       }
 
@@ -146,19 +235,20 @@ export function renderAnalysis(container, { profile }) {
           depth: 12,
           minDisplayDepth: 8,
           onInfo: (info) => {
-            if (disposed || runId !== analyzeRunId) return;
+            if (disposed || runId !== analyzeRunId || !opts.engine) return;
             evalBar.update(scoreToWinChance(info.score), formatScore(info.score));
             engineInfo.textContent = `Depth ${info.depth} · ${formatScore(info.score)} · ${info.pv.slice(0, 6).join(" ")}`;
-            if (info.pv[0]) board.setArrows(bestMoveArrow(info.pv[0], "cyan"));
+            if (opts.bestMoveArrow && info.pv[0]) board.setArrows(bestMoveArrow(info.pv[0], "cyan"));
+            else board.setArrows([]);
           },
         });
-        if (disposed || runId !== analyzeRunId || !res) return;
+        if (disposed || runId !== analyzeRunId || !res || !opts.engine) return;
         evalCache.set(fen, res);
         evalBar.update(scoreToWinChance(res.score), formatScore(res.score));
         engineInfo.textContent = res.terminal
           ? `Game over · ${formatScore(res.score)}`
           : `Depth ${res.depth} · ${formatScore(res.score)}${res.bestMove ? ` · Best: ${res.bestMove}` : ""}`;
-        board.setArrows(res.bestMove ? bestMoveArrow(res.bestMove, "cyan") : []);
+        board.setArrows(opts.bestMoveArrow && res.bestMove ? bestMoveArrow(res.bestMove, "cyan") : []);
       } catch (err) {
         if (disposed || runId !== analyzeRunId) return;
         engineInfo.textContent = `Engine error: ${err.message || "unavailable"}`;
@@ -185,6 +275,8 @@ export function renderAnalysis(container, { profile }) {
         interactive: true,
         allowedColor: "both",
         lastMove: snap.lastMove,
+        coordinates: opts.coordinates,
+        showDests: opts.legalMoveDots,
         onMove: ({ from, to, promotion }) => {
           const c = new Chess();
           try {
@@ -212,12 +304,34 @@ export function renderAnalysis(container, { profile }) {
         },
       });
 
-      fenInput.value = snap.fen;
-      firstBtn.disabled = activePly === 0;
-      prevBtn.disabled = activePly === 0;
-      nextBtn.disabled = activePly === maxPly;
-      endBtn.disabled = activePly === maxPly;
+      replay.syncButtons(activePly, maxPly);
       counterEl.textContent = maxPly === 0 ? "Starting position" : `Move ${activePly} / ${maxPly}`;
+
+      evalBar.element.hidden = !opts.evalBar;
+      const cap = computeCapturedFromFen(snap.fen);
+      const topIsWhite = flipped;
+      clear(topCapBar);
+      clear(botCapBar);
+      topCapBar.appendChild(
+        el(
+          "div",
+          { class: "player-bar-left" },
+          el("span", { class: "small", style: "font-weight: 600;", text: topIsWhite ? "White" : "Black" }),
+          opts.capturedPieces
+            ? createCapturedStrip(topIsWhite ? cap.byWhite : cap.byBlack, topIsWhite ? "b" : "w", topIsWhite ? Math.max(0, cap.advantage) : Math.max(0, -cap.advantage))
+            : null,
+        ),
+      );
+      botCapBar.appendChild(
+        el(
+          "div",
+          { class: "player-bar-left" },
+          el("span", { class: "small", style: "font-weight: 600;", text: topIsWhite ? "Black" : "White" }),
+          opts.capturedPieces
+            ? createCapturedStrip(topIsWhite ? cap.byBlack : cap.byWhite, topIsWhite ? "w" : "b", topIsWhite ? Math.max(0, -cap.advantage) : Math.max(0, cap.advantage))
+            : null,
+        ),
+      );
 
       clear(movesSlot);
       if (maxPly === 0) {
@@ -245,29 +359,30 @@ export function renderAnalysis(container, { profile }) {
           }
         }
         movesSlot.appendChild(list);
-        if (activeBtn) activeBtn.scrollIntoView({ block: "nearest", behavior: "auto" });
+        if (activeBtn) scrollListToItem(list, activeBtn);
       }
 
       runEval();
     }
 
-    const engineToggleBtn = el("button", {
-      type: "button",
-      class: "btn btn-sm btn-primary",
-      text: "Engine: On",
-      onClick: () => {
-        engineOn = !engineOn;
-        engineToggleBtn.textContent = engineOn ? "Engine: On" : "Engine: Off";
-        engineToggleBtn.classList.toggle("btn-primary", engineOn);
-        if (!engineOn && engine) engine.stop();
-        runEval();
+    const optionsMenu = createGameOptionsMenu({
+      mode: "engine",
+      profile,
+      onChange: (next) => {
+        const wasEngine = opts.engine;
+        opts = next;
+        if (!opts.engine && engine) engine.stop();
+        if (wasEngine !== opts.engine || !opts.bestMoveArrow) {
+          board.setArrows([]);
+        }
+        sync();
       },
     });
 
     const layout = el(
       "div",
       { class: "game-layout has-sidebar" },
-      el("div", { class: "board-shell" }, evalBar.element, board.element),
+      el("div", { class: "board-shell" }, evalBar.element, topCapBar, board.element, botCapBar),
       el(
         "div",
         { class: "card stack-sm" },
@@ -275,11 +390,11 @@ export function renderAnalysis(container, { profile }) {
           "div",
           { class: "row-between" },
           el("h2", { text: "Analysis board" }),
-          el("div", { class: "row" }, engineToggleBtn, createMuteButton()),
+          el("div", { class: "row" }, optionsMenu.element),
         ),
         engineInfo,
         msgSlot,
-        el("div", { class: "replay-controls" }, firstBtn, prevBtn, nextBtn, endBtn),
+        replay.element,
         el(
           "div",
           { class: "row-between" },
@@ -301,10 +416,10 @@ export function renderAnalysis(container, { profile }) {
               class: "btn btn-sm btn-danger",
               text: "Restart",
               onClick: () => {
+                replay.stop();
                 baseFen = INITIAL_FEN;
                 snapshots = [{ fen: INITIAL_FEN, lastMove: null, san: null, ply: 0 }];
                 activePly = 0;
-                pgnArea.value = "";
                 clear(msgSlot);
                 sync();
               },
@@ -316,9 +431,16 @@ export function renderAnalysis(container, { profile }) {
           { class: "row" },
           el("button", {
             type: "button",
+            class: "btn btn-sm btn-primary",
+            text: "Load",
+            onClick: openLoadModal,
+          }),
+          el("button", {
+            type: "button",
             class: "btn btn-sm",
             text: "Undo last",
             onClick: () => {
+              replay.stop();
               if (snapshots.length <= 1) return;
               snapshots = snapshots.slice(0, -1);
               activePly = Math.min(activePly, snapshots.length - 1);
@@ -337,57 +459,6 @@ export function renderAnalysis(container, { profile }) {
           }),
         ),
         movesSlot,
-        el("div", { class: "divider" }),
-        el(
-          "div",
-          { class: "form-field" },
-          el("label", { text: "Load FEN" }),
-          el(
-            "div",
-            { class: "row" },
-            fenInput,
-            el("button", {
-              type: "button",
-              class: "btn btn-sm",
-              text: "Load",
-              onClick: () => {
-                clear(msgSlot);
-                try {
-                  const next = new Chess();
-                  next.load(fenInput.value.trim());
-                  baseFen = next.fen();
-                  snapshots = [{ fen: baseFen, lastMove: null, san: null, ply: 0 }];
-                  activePly = 0;
-                  sync();
-                } catch {
-                  msgSlot.appendChild(alertBox("Invalid FEN string.", "error"));
-                }
-              },
-            }),
-          ),
-        ),
-        el(
-          "div",
-          { class: "form-field" },
-          el("label", { text: "Load PGN" }),
-          pgnArea,
-          el("button", {
-            type: "button",
-            class: "btn btn-sm",
-            text: "Load PGN",
-            onClick: () => {
-              clear(msgSlot);
-              try {
-                const next = new Chess();
-                next.loadPgn(pgnArea.value.trim());
-                loadSnapshotsFromChess(next, INITIAL_FEN);
-                sync();
-              } catch {
-                msgSlot.appendChild(alertBox("Invalid PGN string.", "error"));
-              }
-            },
-          }),
-        ),
       ),
     );
 

@@ -1,6 +1,139 @@
 import { alertBox, el } from "./dom.js";
+import { createNavIcon } from "./icons.js";
+import { createPieceSvg } from "./pieces.js";
 import { isMuted, toggleMuted } from "./sound.js";
 import { fetchMyActiveGameId } from "./supabase.js";
+
+/**
+ * Clean icon-only replay button (no text, accessible aria-label & title).
+ */
+export function createReplayButton(iconName, label, onClick) {
+  return el(
+    "button",
+    {
+      type: "button",
+      class: "btn btn-sm",
+      "aria-label": label,
+      title: label,
+      onClick,
+    },
+    createNavIcon(iconName, 18),
+  );
+}
+
+/**
+ * Shared 5-button replay bar: [Start, Back, Play/Pause, Forward, End].
+ * Plays slowly (~1.2s per move) from the current move, stopping cleanly at the end
+ * or on any manual navigation.
+ */
+export function createReplayController({ getPly, getMaxPly, onStep, intervalMs = 1200 }) {
+  let playing = false;
+  let timer = null;
+
+  const firstBtn = createReplayButton("first", "Start", () => {
+    stop();
+    onStep(0, true);
+  });
+  const prevBtn = createReplayButton("prev", "Back", () => {
+    stop();
+    onStep(-1, false);
+  });
+  const playBtn = el("button", {
+    type: "button",
+    class: "btn btn-sm",
+    "aria-label": "Play",
+    title: "Play",
+    onClick: () => {
+      if (playing) stop();
+      else start();
+    },
+  });
+  const nextBtn = createReplayButton("next", "Forward", () => {
+    stop();
+    onStep(1, false);
+  });
+  const endBtn = createReplayButton("last", "End", () => {
+    stop();
+    onStep(getMaxPly(), true);
+  });
+
+  function renderPlayIcon() {
+    while (playBtn.firstChild) playBtn.removeChild(playBtn.firstChild);
+    playBtn.appendChild(createNavIcon(playing ? "pauseSolid" : "playSolid", 18));
+    playBtn.setAttribute("aria-label", playing ? "Pause" : "Play");
+    playBtn.setAttribute("title", playing ? "Pause" : "Play");
+    playBtn.classList.toggle("btn-primary", playing);
+  }
+
+  function stop() {
+    if (!playing && !timer) return;
+    playing = false;
+    if (timer) {
+      window.clearInterval(timer);
+      timer = null;
+    }
+    renderPlayIcon();
+  }
+
+  function start() {
+    const maxPly = getMaxPly();
+    if (maxPly <= 0) return;
+    if (getPly() >= maxPly) {
+      onStep(0, true);
+    }
+    playing = true;
+    renderPlayIcon();
+    timer = window.setInterval(() => {
+      const cur = getPly();
+      const max = getMaxPly();
+      if (cur >= max) {
+        stop();
+        return;
+      }
+      onStep(cur + 1, true);
+      if (getPly() >= max) {
+        stop();
+      }
+    }, intervalMs);
+  }
+
+  function syncButtons(curPly, maxPly) {
+    firstBtn.disabled = curPly <= 0;
+    prevBtn.disabled = curPly <= 0;
+    playBtn.disabled = maxPly <= 0;
+    nextBtn.disabled = curPly >= maxPly;
+    endBtn.disabled = curPly >= maxPly;
+    if (playing && curPly >= maxPly) {
+      stop();
+    }
+  }
+
+  renderPlayIcon();
+
+  return {
+    element: el("div", { class: "replay-controls" }, firstBtn, prevBtn, playBtn, nextBtn, endBtn),
+    syncButtons,
+    stop,
+    isPlaying: () => playing,
+    destroy: stop,
+  };
+}
+
+/**
+ * Renders grouped captured pieces (q, r, b, n, p) with `+N` material advantage.
+ */
+export function createCapturedStrip(capturedTypes, pieceColor, advantage) {
+  const wrap = el("div", { class: "captured-strip" });
+  if (Array.isArray(capturedTypes) && capturedTypes.length > 0) {
+    for (const type of capturedTypes) {
+      wrap.appendChild(createPieceSvg(type, pieceColor, "captured-piece-svg"));
+    }
+  }
+  if (advantage > 0) {
+    wrap.appendChild(el("span", { class: "material-adv", text: `+${advantage}` }));
+  }
+  return wrap;
+}
 
 export function createMuteButton() {
   const btn = el("button", {

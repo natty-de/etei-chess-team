@@ -10,8 +10,8 @@ import {
   formatPoints,
   formatTimeControl,
   loadingState,
-  shortResult,
 } from "../dom.js";
+import { createOutcomeIcon } from "../icons.js";
 import {
   fetchProfilesByIds,
   fetchRecentFinishedGames,
@@ -83,7 +83,6 @@ export async function renderHome(container) {
     const playerIds = games.flatMap((g) => [g.white_id, g.black_id]);
     const profiles = await fetchProfilesByIds(playerIds);
 
-    // Standings table
     clear(standingsCard);
     standingsCard.appendChild(
       el("div", { class: "card-header" }, el("h2", { text: "Standings" })),
@@ -99,14 +98,7 @@ export async function renderHome(container) {
             "tr",
             {},
             el("td", { class: "dim", style: "width: 1.8rem;", text: String(idx + 1) }),
-            el(
-              "td",
-              {},
-              el("a", {
-                href: `#/player/${row.id}`,
-                text: row.display_name,
-              }),
-            ),
+            el("td", {}, el("a", { href: `#/player/${row.id}`, text: row.display_name })),
             el("td", { class: "num", text: String(row.played) }),
             el("td", { class: "num", text: String(row.wins) }),
             el("td", { class: "num", text: String(row.draws) }),
@@ -148,7 +140,6 @@ export async function renderHome(container) {
       );
     }
 
-    // Recent finished games
     clear(gamesCard);
     gamesCard.appendChild(
       el("div", { class: "card-header" }, el("h2", { text: "Recent finished games" })),
@@ -161,6 +152,8 @@ export async function renderHome(container) {
       for (const g of games) {
         const whiteName = profiles.get(g.white_id)?.display_name || "Unknown";
         const blackName = profiles.get(g.black_id)?.display_name || "Unknown";
+        const whiteOutcome = g.result === "1-0" ? "win" : g.result === "0-1" ? "loss" : "draw";
+        const blackOutcome = g.result === "0-1" ? "win" : g.result === "1-0" ? "loss" : "draw";
         const tc = formatTimeControl(g.time_initial_ms, g.time_increment_ms);
         const reason = formatEndReason(g.end_reason);
         const dateStr = formatDate(g.finished_at || g.created_at);
@@ -171,16 +164,27 @@ export async function renderHome(container) {
 
         list.appendChild(
           el(
-            "div",
-            { class: "list-item" },
+            "a",
+            { class: "list-item game-history-link", href: `#/game/${g.id}` },
             el(
               "div",
               { class: "list-item-main" },
-              el("a", {
-                class: "game-link-title",
-                href: `#/game/${g.id}`,
-                text: `${whiteName} vs ${blackName}`,
-              }),
+              el(
+                "div",
+                { class: "home-game-pair" },
+                el(
+                  "span",
+                  { class: "home-game-side" },
+                  createOutcomeIcon(whiteOutcome),
+                  el("span", { class: "game-link-title", text: whiteName }),
+                ),
+                el(
+                  "span",
+                  { class: "home-game-side" },
+                  createOutcomeIcon(blackOutcome),
+                  el("span", { class: "game-link-title", text: blackName }),
+                ),
+              ),
               el(
                 "div",
                 { class: "row", style: "gap: 0.35rem;" },
@@ -188,11 +192,6 @@ export async function renderHome(container) {
                 g.edited_by_admin ? el("span", { class: "edited-tag", text: "edited by admin" }) : null,
               ),
             ),
-            el("a", {
-              class: "result-pill",
-              href: `#/game/${g.id}`,
-              text: shortResult(g.result),
-            }),
           ),
         );
       }

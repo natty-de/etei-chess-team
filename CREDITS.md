@@ -30,5 +30,10 @@ This project includes and uses the following third-party open-source components:
 - **Source:** https://github.com/lichess-org/chess-openings
 - **File:** `vendor/openings/openings.json` (3,865 ECO opening lines)
 
+## Inter Font (`@fontsource/inter`)
+- **License:** SIL Open Font License 1.1 ([`vendor/fonts/LICENSE`](./vendor/fonts/LICENSE))
+- **Source:** https://rsms.me/inter/ & https://fontsource.org/fonts/inter
+- **Files:** `vendor/fonts/inter-latin-{400,500,600,700}-normal.woff2`
+
 ## Move & Capture Sounds
 - Original procedural Web Audio API sound effects synthesized in [`js/sound.js`](./js/sound.js) (released under CC0-1.0 / public domain).

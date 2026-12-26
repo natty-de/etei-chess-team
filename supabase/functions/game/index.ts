@@ -4,6 +4,7 @@ import { corsHeaders, errorResponse, jsonResponse } from "../_shared/cors.ts";
 
 const INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 const ABORT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+const CHALLENGE_EXPIRE_MS = 10 * 60 * 1000;
 const MIN_TIME_INITIAL_MS = 60 * 1000;
 const MAX_TIME_INITIAL_MS = 180 * 60 * 1000;
 const MAX_TIME_INCREMENT_MS = 60 * 1000;
@@ -335,12 +336,12 @@ Deno.serve(async (req: Request) => {
           hasBusyGame(userId),
           admin
             .from("games")
-            .select("id")
+            .select("id, created_at")
             .eq("status", "invited")
             .or(
               `and(white_id.eq.${userId},black_id.eq.${opponentId}),and(white_id.eq.${opponentId},black_id.eq.${userId})`,
             )
-            .limit(1),
+            .limit(5),
         ]);
 
         const opponent = oppRes.data;
@@ -350,7 +351,22 @@ Deno.serve(async (req: Request) => {
         if (busy) {
           return errorResponse("Finish or confirm your current game before sending a new challenge.", 409);
         }
-        if ((inviteRes.data?.length ?? 0) > 0) {
+        const nowMs = Date.now();
+        const freshInvites = (inviteRes.data ?? []).filter((inv) => {
+          const created = Date.parse(inv.created_at);
+          return !Number.isFinite(created) || nowMs - created < CHALLENGE_EXPIRE_MS;
+        });
+        const expiredInviteIds = (inviteRes.data ?? [])
+          .filter((inv) => !freshInvites.includes(inv))
+          .map((inv) => inv.id);
+        if (expiredInviteIds.length > 0) {
+          await admin
+            .from("games")
+            .update({ status: "cancelled", end_reason: "expired", finished_at: new Date(nowMs).toISOString() })
+            .in("id", expiredInviteIds)
+            .eq("status", "invited");
+        }
+        if (freshInvites.length > 0) {
           return errorResponse("There is already a pending challenge between you two.", 409);
         }
 
@@ -388,6 +404,15 @@ Deno.serve(async (req: Request) => {
         }
         if (game.status !== "invited") {
           return errorResponse("This challenge is no longer open.", 409);
+        }
+        const createdMs = Date.parse(game.created_at);
+        if (Number.isFinite(createdMs) && Date.now() - createdMs >= CHALLENGE_EXPIRE_MS) {
+          await admin
+            .from("games")
+            .update({ status: "cancelled", end_reason: "expired", finished_at: new Date().toISOString() })
+            .eq("id", preParsedGameId)
+            .eq("status", "invited");
+          return errorResponse("This challenge has expired (10 minute limit).", 409);
         }
 
         const otherId = game.white_id === userId ? game.black_id : game.white_id;

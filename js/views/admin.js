@@ -4,6 +4,7 @@ import { createTimeControlPicker } from "../components.js";
 import {
   alertBox,
   clear,
+  closeModal,
   confirmDialog,
   el,
   emptyState,
@@ -136,7 +137,7 @@ export function renderAdmin(container, { profile }) {
             player_id: player.id,
             password: pwInput.value,
           });
-          clear(document.getElementById("modal-root"));
+          closeModal(null);
           setMsg(`Password updated for ${player.display_name}.`, "info");
         } catch (err) {
           errEl.appendChild(alertBox(err.message || "Could not update password.", "error"));
@@ -315,13 +316,50 @@ export function renderAdmin(container, { profile }) {
         el("option", { value: p.id, text: p.display_name, selected: p.id === game.black_id }),
       ),
     );
-    const resultSelect = el(
+    let resultValue = game.result || "1-0";
+    const resultBtnBox = el("div", { class: "result-btn-group" });
+    const pgnResultSelect = el(
       "select",
       { class: "select" },
-      el("option", { value: "1-0", text: "White wins (1-0)", selected: game.result === "1-0" }),
-      el("option", { value: "0-1", text: "Black wins (0-1)", selected: game.result === "0-1" }),
-      el("option", { value: "1/2-1/2", text: "Draw (½-½)", selected: game.result === "1/2-1/2" }),
+      el("option", { value: "1-0", text: "White wins (1-0)", selected: resultValue === "1-0" }),
+      el("option", { value: "0-1", text: "Black wins (0-1)", selected: resultValue === "0-1" }),
+      el("option", { value: "1/2-1/2", text: "Draw (½-½)", selected: resultValue === "1/2-1/2" }),
     );
+    pgnResultSelect.addEventListener("change", () => {
+      resultValue = pgnResultSelect.value;
+    });
+
+    function selectedName(sel, fallback) {
+      return sel.options[sel.selectedIndex]?.textContent || fallback;
+    }
+
+    function syncResultButtons() {
+      pgnResultSelect.value = resultValue;
+      clear(resultBtnBox);
+      const wName = selectedName(whiteSelect, "White");
+      const bName = selectedName(blackSelect, "Black");
+      for (const [val, label] of [
+        ["1-0", `${wName} wins`],
+        ["1/2-1/2", "Draw"],
+        ["0-1", `${bName} wins`],
+      ]) {
+        resultBtnBox.appendChild(
+          el("button", {
+            type: "button",
+            class: resultValue === val ? "btn btn-sm btn-primary" : "btn btn-sm",
+            text: label,
+            onClick: () => {
+              resultValue = val;
+              syncResultButtons();
+            },
+          }),
+        );
+      }
+    }
+    whiteSelect.addEventListener("change", syncResultButtons);
+    blackSelect.addEventListener("change", syncResultButtons);
+    syncResultButtons();
+
     const dateInput = el("input", {
       type: "date",
       class: "input",
@@ -367,6 +405,8 @@ export function renderAdmin(container, { profile }) {
 
     const modeTabs = el("div", { class: "tabs" });
     const pgnBox = el("div", { class: "form-field" }, el("label", { text: "Moves (PGN)" }), pgnArea);
+    const resultOnlyBox = el("div", { class: "form-field" }, el("label", { text: "Result" }), resultBtnBox);
+    const pgnResultRow = el("div", { class: "form-field" }, el("label", { text: "Result" }), pgnResultSelect);
     const boardBox = el(
       "div",
       { class: "stack-sm" },
@@ -438,6 +478,8 @@ export function renderAdmin(container, { profile }) {
       }
       pgnBox.hidden = editMode !== "pgn";
       boardBox.hidden = editMode !== "board";
+      resultOnlyBox.hidden = editMode !== "result";
+      pgnResultRow.hidden = editMode === "result";
       if (editMode === "board") {
         miniBoard.redrawAll();
       }
@@ -463,14 +505,14 @@ export function renderAdmin(container, { profile }) {
             game_id: game.id,
             white_id: whiteSelect.value,
             black_id: blackSelect.value,
-            result: resultSelect.value,
+            result: resultValue,
             finished_at: dateInput.value,
             result_only: editMode === "result",
             pgn: editMode === "board" ? boardChess.pgn() : editMode === "pgn" ? pgnArea.value : "",
           };
           await adminAction(payload);
           miniBoard.destroy();
-          clear(document.getElementById("modal-root"));
+          closeModal(null);
           setMsg(`Game #${game.id} updated (marked "edited by admin").`, "info");
           await refreshAll();
           renderGamesTab();
@@ -490,11 +532,12 @@ export function renderAdmin(container, { profile }) {
         errSlot,
         el("div", { class: "form-field" }, el("label", { text: "White" }), whiteSelect),
         el("div", { class: "form-field" }, el("label", { text: "Black" }), blackSelect),
-        el("div", { class: "form-field" }, el("label", { text: "Result" }), resultSelect),
         el("div", { class: "form-field" }, el("label", { text: "Date" }), dateInput),
         modeTabs,
+        resultOnlyBox,
         pgnBox,
         boardBox,
+        pgnResultRow,
         saveBtn,
       ),
       buttons: [{ label: "Cancel", value: null, class: "btn btn-ghost" }],
@@ -712,13 +755,49 @@ export function renderAdmin(container, { profile }) {
       { class: "select" },
       ...activePlayers.map((p, i) => el("option", { value: p.id, text: p.display_name, selected: i === 1 })),
     );
-    const resultSelect = el(
+    let createResultValue = "1-0";
+    const createResultBtnBox = el("div", { class: "result-btn-group" });
+    const createPgnResultSelect = el(
       "select",
       { class: "select" },
       el("option", { value: "1-0", text: "White wins (1-0)" }),
       el("option", { value: "0-1", text: "Black wins (0-1)" }),
       el("option", { value: "1/2-1/2", text: "Draw (½-½)" }),
     );
+    createPgnResultSelect.addEventListener("change", () => {
+      createResultValue = createPgnResultSelect.value;
+    });
+
+    function selectedPlayerName(sel, fallback) {
+      return sel.options[sel.selectedIndex]?.textContent || fallback;
+    }
+
+    function syncCreateResultButtons() {
+      createPgnResultSelect.value = createResultValue;
+      clear(createResultBtnBox);
+      const wName = selectedPlayerName(whiteSelect, "White");
+      const bName = selectedPlayerName(blackSelect, "Black");
+      for (const [val, label] of [
+        ["1-0", `${wName} wins`],
+        ["1/2-1/2", "Draw"],
+        ["0-1", `${bName} wins`],
+      ]) {
+        createResultBtnBox.appendChild(
+          el("button", {
+            type: "button",
+            class: createResultValue === val ? "btn btn-sm btn-primary" : "btn btn-sm",
+            text: label,
+            onClick: () => {
+              createResultValue = val;
+              syncCreateResultButtons();
+            },
+          }),
+        );
+      }
+    }
+    whiteSelect.addEventListener("change", syncCreateResultButtons);
+    blackSelect.addEventListener("change", syncCreateResultButtons);
+    syncCreateResultButtons();
     const dateInput = el("input", {
       type: "date",
       class: "input",
@@ -795,11 +874,15 @@ export function renderAdmin(container, { profile }) {
       ),
     );
 
-    recordedFields.appendChild(el("div", { class: "form-field" }, el("label", { text: "Result" }), resultSelect));
+    const createResultOnlyBox = el("div", { class: "form-field" }, el("label", { text: "Result" }), createResultBtnBox);
+    const createPgnResultRow = el("div", { class: "form-field" }, el("label", { text: "Result" }), createPgnResultSelect);
+
     recordedFields.appendChild(el("div", { class: "form-field" }, el("label", { text: "Date" }), dateInput));
     recordedFields.appendChild(entryTabs);
+    recordedFields.appendChild(createResultOnlyBox);
     recordedFields.appendChild(pgnField);
     recordedFields.appendChild(boardField);
+    recordedFields.appendChild(createPgnResultRow);
 
     function syncForm() {
       clear(kindSeg);
@@ -850,6 +933,21 @@ export function renderAdmin(container, { profile }) {
             class: entryMode === em ? "active" : "",
             text: label,
             onClick: () => {
+              setMsg("");
+              if (em === "board" && entryMode === "pgn" && pgnArea.value.trim()) {
+                try {
+                  const test = new Chess();
+                  test.loadPgn(pgnArea.value.trim());
+                  boardChess.reset();
+                  boardChess.loadPgn(pgnArea.value.trim());
+                } catch {
+                  setMsg("Cannot switch to Record on board: pasted PGN has an invalid move.", "error");
+                  return;
+                }
+                syncRecBoard();
+              } else if (em === "board") {
+                syncRecBoard();
+              }
               entryMode = em;
               syncForm();
             },
@@ -859,8 +957,10 @@ export function renderAdmin(container, { profile }) {
 
       tcWrap.hidden = mode !== "online";
       recordedFields.hidden = kind !== "recorded";
+      createResultOnlyBox.hidden = entryMode !== "result";
       pgnField.hidden = entryMode !== "pgn";
       boardField.hidden = entryMode !== "board";
+      createPgnResultRow.hidden = entryMode === "result";
       if (kind === "recorded" && entryMode === "board") {
         recBoard.redrawAll();
       }
@@ -893,7 +993,7 @@ export function renderAdmin(container, { profile }) {
               };
               if (mode === "online") Object.assign(payload, tcPicker.getValue());
               if (kind === "recorded") {
-                payload.result = resultSelect.value;
+                payload.result = createResultValue;
                 payload.finished_at = dateInput.value;
                 payload.result_only = entryMode === "result";
                 payload.pgn = entryMode === "board" ? boardChess.pgn() : entryMode === "pgn" ? pgnArea.value : "";

@@ -1,3 +1,4 @@
+import { CHALLENGE_EXPIRE_MS, isChallengeExpired } from "../challenge-notifier.js";
 import { createTimeControlPicker } from "../components.js";
 import {
   alertBox,
@@ -40,6 +41,7 @@ export function renderPlay(container, { profile }) {
 
   let disposed = false;
   let channel = null;
+  let expiryTimer = null;
   let selectedMode = "online";
   let lastChallengeKey = "";
   const tcPicker = createTimeControlPicker("none");
@@ -92,11 +94,32 @@ export function renderPlay(container, { profile }) {
         (g) => g.status === "awaiting_confirmation" && g.challenger_id === profile.id,
       );
       const incoming = myGames.filter(
-        (g) => g.status === "invited" && g.challenger_id !== profile.id,
+        (g) => g.status === "invited" && g.challenger_id !== profile.id && !isChallengeExpired(g),
       );
       const outgoing = myGames.filter(
-        (g) => g.status === "invited" && g.challenger_id === profile.id,
+        (g) => g.status === "invited" && g.challenger_id === profile.id && !isChallengeExpired(g),
       );
+
+      // Schedule auto-refresh right when the earliest pending challenge expires (10m)
+      if (expiryTimer) {
+        window.clearTimeout(expiryTimer);
+        expiryTimer = null;
+      }
+      const allPending = [...incoming, ...outgoing];
+      if (allPending.length > 0) {
+        const nowMs = Date.now();
+        let earliest = Infinity;
+        for (const g of allPending) {
+          const createdMs = Date.parse(g.created_at);
+          if (Number.isFinite(createdMs)) {
+            const rem = createdMs + CHALLENGE_EXPIRE_MS - nowMs;
+            if (rem < earliest) earliest = rem;
+          }
+        }
+        if (Number.isFinite(earliest)) {
+          expiryTimer = window.setTimeout(() => refresh(), Math.max(500, earliest + 250));
+        }
+      }
       const isBusy =
         activeGames.length > 0 || waitingConfirmForMe.length > 0 || waitingConfirmFromOther.length > 0;
 
@@ -123,7 +146,7 @@ export function renderPlay(container, { profile }) {
                 el("a", {
                   class: "game-link-title",
                   href: `#/game/${g.id}`,
-                  text: `vs ${oppName}`,
+                  text: oppName,
                 }),
                 el("span", { class: "small muted", text: note }),
               ),
@@ -155,7 +178,7 @@ export function renderPlay(container, { profile }) {
                 el("a", {
                   class: "game-link-title",
                   href: `#/game/${g.id}`,
-                  text: `vs ${oppName}`,
+                  text: oppName,
                 }),
                 el("span", {
                   class: "small muted",
@@ -413,7 +436,7 @@ export function renderPlay(container, { profile }) {
               el(
                 "div",
                 { class: "list-item-main" },
-                el("span", { class: "game-link-title", text: `To ${oppName}` }),
+                el("span", { class: "game-link-title", text: oppName }),
                 el("span", { class: "small dim", text: metaText }),
               ),
               cancelBtn,
@@ -462,6 +485,7 @@ export function renderPlay(container, { profile }) {
 
   return () => {
     disposed = true;
+    if (expiryTimer) window.clearTimeout(expiryTimer);
     document.removeEventListener("visibilitychange", onVisible);
     window.removeEventListener("online", onOnline);
     if (channel && sb) {

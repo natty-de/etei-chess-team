@@ -325,3 +325,67 @@ export async function changeMyPassword(newPassword) {
     throw new Error(error.message || "Could not update password.");
   }
 }
+
+export async function fetchMyPreferences() {
+  const sb = getSupabase();
+  if (!sb) return null;
+  const { data: sessionData } = await sb.auth.getSession();
+  const userId = sessionData?.session?.user?.id;
+  if (!userId) return null;
+
+  const { data, error } = await sb
+    .from("user_preferences")
+    .select("board_theme, accent_color, game_options")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (error) {
+    // Fallback if game_options migration has not been applied yet
+    const fallback = await sb
+      .from("user_preferences")
+      .select("board_theme, accent_color")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (fallback.error || !fallback.data) return null;
+    return fallback.data;
+  }
+  return data || null;
+}
+
+export async function saveMyPreferences({ board_theme, accent_color, game_options }) {
+  const sb = getSupabase();
+  if (!sb) return null;
+  const { data: sessionData } = await sb.auth.getSession();
+  const userId = sessionData?.session?.user?.id;
+  if (!userId) return null;
+
+  const payload = {
+    user_id: userId,
+    board_theme,
+    accent_color,
+    updated_at: new Date().toISOString(),
+  };
+  if (game_options && typeof game_options === "object") {
+    payload.game_options = game_options;
+  }
+
+  let res = await sb
+    .from("user_preferences")
+    .upsert(payload, { onConflict: "user_id" })
+    .select("board_theme, accent_color, game_options")
+    .single();
+
+  if (res.error && payload.game_options) {
+    delete payload.game_options;
+    res = await sb
+      .from("user_preferences")
+      .upsert(payload, { onConflict: "user_id" })
+      .select("board_theme, accent_color")
+      .single();
+  }
+
+  if (res.error) {
+    throw new Error("Could not save preferences to your account.");
+  }
+  return res.data;
+}
