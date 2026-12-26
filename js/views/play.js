@@ -1,3 +1,4 @@
+import { createTimeControlPicker } from "../components.js";
 import {
   alertBox,
   clear,
@@ -7,6 +8,7 @@ import {
   formatDateTime,
   formatMode,
   formatResultLabel,
+  formatTimeControl,
   loadingState,
 } from "../dom.js";
 import {
@@ -39,6 +41,8 @@ export function renderPlay(container, { profile }) {
   let disposed = false;
   let channel = null;
   let selectedMode = "online";
+  let lastChallengeKey = "";
+  const tcPicker = createTimeControlPicker("none");
 
   const root = el("div", { class: "stack" });
   root.appendChild(el("h1", { text: "Play" }));
@@ -93,9 +97,10 @@ export function renderPlay(container, { profile }) {
       const outgoing = myGames.filter(
         (g) => g.status === "invited" && g.challenger_id === profile.id,
       );
-      const isBusy = activeGames.length > 0 || waitingConfirmForMe.length > 0 || waitingConfirmFromOther.length > 0;
+      const isBusy =
+        activeGames.length > 0 || waitingConfirmForMe.length > 0 || waitingConfirmFromOther.length > 0;
 
-      // Current game section
+      // Current game
       clear(currentCard);
       if (activeGames.length > 0 || waitingConfirmFromOther.length > 0) {
         const card = el("section", { class: "card stack-sm" });
@@ -103,9 +108,10 @@ export function renderPlay(container, { profile }) {
         for (const g of [...activeGames, ...waitingConfirmFromOther]) {
           const oppName = nameOf(otherOf(g));
           const isAwaiting = g.status === "awaiting_confirmation";
+          const tc = formatTimeControl(g.time_initial_ms, g.time_increment_ms);
           const note = isAwaiting
             ? `Waiting for ${oppName} to confirm (${formatResultLabel(g.result)})`
-            : `${formatMode(g.mode)} · ${g.white_id === profile.id ? "White" : "Black"}`;
+            : `${formatMode(g.mode)}${tc ? ` · ${tc}` : ""} · ${g.white_id === profile.id ? "White" : "Black"}`;
 
           card.appendChild(
             el(
@@ -132,7 +138,7 @@ export function renderPlay(container, { profile }) {
         currentCard.appendChild(card);
       }
 
-      // Results waiting for my confirmation
+      // Awaiting confirmation
       clear(confirmCard);
       if (waitingConfirmForMe.length > 0) {
         const card = el("section", { class: "card stack-sm" });
@@ -167,122 +173,147 @@ export function renderPlay(container, { profile }) {
         confirmCard.appendChild(card);
       }
 
-      // New challenge form
-      clear(challengeCard);
-      challengeCard.appendChild(el("h2", { text: "New challenge" }));
-
+      // New challenge form (only rebuild if busy state or opponent list actually changes,
+      // so Realtime updates never wipe an in-progress selection or custom timer input!)
       const opponents = players.filter((p) => p.id !== profile.id);
-      if (isBusy) {
-        challengeCard.appendChild(
-          alertBox("Finish or confirm your current game before sending a new challenge.", "info"),
-        );
-      } else if (opponents.length === 0) {
-        challengeCard.appendChild(emptyState("No other active players available yet."));
-      } else {
-        const oppSelect = el(
-          "select",
-          { id: "challenge-opponent", class: "select", required: true },
-          el("option", { value: "", text: "Select an opponent..." }),
-          ...opponents.map((p) =>
-            el("option", { value: p.id, text: p.display_name }),
-          ),
-        );
+      const challengeKey = `${isBusy}|${opponents.map((p) => `${p.id}:${p.display_name}`).join(",")}`;
+      if (challengeKey !== lastChallengeKey) {
+        lastChallengeKey = challengeKey;
+        clear(challengeCard);
+        challengeCard.appendChild(el("h2", { text: "New challenge" }));
 
-        const onlineBtn = el("button", {
-          type: "button",
-          class: selectedMode === "online" ? "active" : "",
-          text: "Online",
-          onClick: () => {
-            selectedMode = "online";
-            onlineBtn.classList.add("active");
-            boardBtn.classList.remove("active");
-            modeHint.textContent = "Each player uses their own phone with live sync.";
-          },
-        });
-        const boardBtn = el("button", {
-          type: "button",
-          class: selectedMode === "board" ? "active" : "",
-          text: "On board",
-          onClick: () => {
-            selectedMode = "board";
-            boardBtn.classList.add("active");
-            onlineBtn.classList.remove("active");
-            modeHint.textContent = "Real board. Your phone records moves or just the result.";
-          },
-        });
+        if (isBusy) {
+          challengeCard.appendChild(
+            alertBox("Finish or confirm your current game before sending a new challenge.", "info"),
+          );
+        } else if (opponents.length === 0) {
+          challengeCard.appendChild(emptyState("No other active players available yet."));
+        } else {
+          const oppSelect = el(
+            "select",
+            { id: "challenge-opponent", class: "select", required: true },
+            el("option", { value: "", text: "Select an opponent..." }),
+            ...opponents.map((p) => el("option", { value: p.id, text: p.display_name })),
+          );
 
-        const modeHint = el("p", {
-          class: "small dim",
-          style: "margin: 0;",
-          text:
-            selectedMode === "online"
-              ? "Each player uses their own phone with live sync."
-              : "Real board. Your phone records moves or just the result.",
-        });
+          const tcWrap = el(
+            "div",
+            { class: "form-field", hidden: selectedMode !== "online" },
+            el("label", { text: "Timer (online only)" }),
+            tcPicker.element,
+          );
 
-        const sendBtn = el("button", {
-          type: "submit",
-          class: "btn btn-primary",
-          text: "Send challenge",
-        });
+          const modeHint = el("p", {
+            class: "small dim",
+            style: "margin: 0;",
+            text:
+              selectedMode === "online"
+                ? "Each player uses their own phone with live sync. Clocks start after White's first move."
+                : "Real board. Your phone records moves or just the result.",
+          });
 
-        const form = el(
-          "form",
-          {
-            class: "stack-sm",
-            onSubmit: async (e) => {
-              e.preventDefault();
-              clear(msgSlot);
-              if (!oppSelect.value) {
-                showMessage("Please select an opponent.", "error");
-                return;
-              }
-              sendBtn.disabled = true;
-              sendBtn.textContent = "Sending...";
-              try {
-                await gameAction({
-                  action: "challenge",
-                  opponent_id: oppSelect.value,
-                  mode: selectedMode,
-                });
-                showMessage("Challenge sent! Colors will be assigned randomly on accept.", "info");
-                await refresh();
-              } catch (err) {
-                showMessage(err.message || "Could not send challenge.", "error");
-              } finally {
-                sendBtn.disabled = false;
-                sendBtn.textContent = "Send challenge";
-              }
+          const onlineBtn = el("button", {
+            type: "button",
+            class: selectedMode === "online" ? "active" : "",
+            text: "Online",
+            onClick: () => {
+              selectedMode = "online";
+              onlineBtn.classList.add("active");
+              boardBtn.classList.remove("active");
+              tcWrap.hidden = false;
+              modeHint.textContent =
+                "Each player uses their own phone with live sync. Clocks start after White's first move.";
             },
-          },
-          el(
-            "div",
-            { class: "form-field" },
-            el("label", { for: "challenge-opponent", text: "Opponent" }),
-            oppSelect,
-          ),
-          el(
-            "div",
-            { class: "form-field" },
-            el("label", { text: "Mode" }),
-            el("div", { class: "segmented" }, onlineBtn, boardBtn),
-            modeHint,
-          ),
-          el("div", { class: "row", style: "margin-top: 0.25rem;" }, sendBtn),
-        );
+          });
+          const boardBtn = el("button", {
+            type: "button",
+            class: selectedMode === "board" ? "active" : "",
+            text: "On board",
+            onClick: () => {
+              selectedMode = "board";
+              boardBtn.classList.add("active");
+              onlineBtn.classList.remove("active");
+              tcWrap.hidden = true;
+              modeHint.textContent = "Real board. Your phone records moves or just the result.";
+            },
+          });
 
-        challengeCard.appendChild(form);
+          const sendBtn = el("button", {
+            type: "submit",
+            class: "btn btn-primary",
+            text: "Send challenge",
+          });
+
+          const form = el(
+            "form",
+            {
+              class: "stack-sm",
+              onSubmit: async (e) => {
+                e.preventDefault();
+                clear(msgSlot);
+                if (!oppSelect.value) {
+                  showMessage("Please select an opponent.", "error");
+                  return;
+                }
+                sendBtn.disabled = true;
+                sendBtn.textContent = "Sending...";
+                try {
+                  const payload = {
+                    action: "challenge",
+                    opponent_id: oppSelect.value,
+                    mode: selectedMode,
+                  };
+                  if (selectedMode === "online") {
+                    Object.assign(payload, tcPicker.getValue());
+                  }
+                  await gameAction(payload);
+                  showMessage("Challenge sent! Colors will be assigned randomly on accept.", "info");
+                  await refresh();
+                } catch (err) {
+                  showMessage(err.message || "Could not send challenge.", "error");
+                } finally {
+                  sendBtn.disabled = false;
+                  sendBtn.textContent = "Send challenge";
+                }
+              },
+            },
+            el(
+              "div",
+              { class: "form-field" },
+              el("label", { for: "challenge-opponent", text: "Opponent" }),
+              oppSelect,
+            ),
+            el(
+              "div",
+              { class: "form-field" },
+              el("label", { text: "Mode" }),
+              el("div", { class: "segmented" }, onlineBtn, boardBtn),
+              modeHint,
+            ),
+            tcWrap,
+            el("div", { class: "row", style: "margin-top: 0.25rem;" }, sendBtn),
+          );
+
+          challengeCard.appendChild(form);
+        }
       }
 
       // Incoming challenges
       clear(incomingCard);
-      incomingCard.appendChild(el("div", { class: "card-header" }, el("h2", { text: "Incoming challenges" })));
+      incomingCard.appendChild(
+        el("div", { class: "card-header" }, el("h2", { text: "Incoming challenges" })),
+      );
       if (incoming.length === 0) {
         incomingCard.appendChild(emptyState("No incoming challenges."));
       } else {
         const list = el("div", { class: "list" });
         for (const g of incoming) {
           const senderName = nameOf(g.challenger_id);
+          const tc = formatTimeControl(g.time_initial_ms, g.time_increment_ms) || "No timer";
+          const metaText = g.mode === "online"
+            ? `Online · ${tc} · ${formatDateTime(g.created_at)}`
+            : `On board · ${formatDateTime(g.created_at)}`;
+
           const acceptBtn = el("button", {
             type: "button",
             class: "btn btn-sm btn-primary",
@@ -326,10 +357,7 @@ export function renderPlay(container, { profile }) {
                 "div",
                 { class: "list-item-main" },
                 el("span", { class: "game-link-title", text: senderName }),
-                el("span", {
-                  class: "small dim",
-                  text: `${formatMode(g.mode)} · ${formatDateTime(g.created_at)}`,
-                }),
+                el("span", { class: "small dim", text: metaText }),
               ),
               el("div", { class: "row" }, acceptBtn, declineBtn),
             ),
@@ -340,13 +368,20 @@ export function renderPlay(container, { profile }) {
 
       // Outgoing challenges
       clear(outgoingCard);
-      outgoingCard.appendChild(el("div", { class: "card-header" }, el("h2", { text: "Outgoing challenges" })));
+      outgoingCard.appendChild(
+        el("div", { class: "card-header" }, el("h2", { text: "Outgoing challenges" })),
+      );
       if (outgoing.length === 0) {
         outgoingCard.appendChild(emptyState("No outgoing challenges."));
       } else {
         const list = el("div", { class: "list" });
         for (const g of outgoing) {
           const oppName = nameOf(otherOf(g));
+          const tc = formatTimeControl(g.time_initial_ms, g.time_increment_ms) || "No timer";
+          const metaText = g.mode === "online"
+            ? `Online · ${tc} · ${formatDateTime(g.created_at)}`
+            : `On board · ${formatDateTime(g.created_at)}`;
+
           const cancelBtn = el("button", {
             type: "button",
             class: "btn btn-sm btn-danger",
@@ -379,10 +414,7 @@ export function renderPlay(container, { profile }) {
                 "div",
                 { class: "list-item-main" },
                 el("span", { class: "game-link-title", text: `To ${oppName}` }),
-                el("span", {
-                  class: "small dim",
-                  text: `${formatMode(g.mode)} · ${formatDateTime(g.created_at)}`,
-                }),
+                el("span", { class: "small dim", text: metaText }),
               ),
               cancelBtn,
             ),
@@ -396,7 +428,6 @@ export function renderPlay(container, { profile }) {
     }
   }
 
-  // Initial load placeholders
   currentCard.appendChild(el("div"));
   challengeCard.appendChild(loadingState("Loading players..."));
   incomingCard.appendChild(el("div", { class: "card-header" }, el("h2", { text: "Incoming challenges" })));
@@ -415,17 +446,24 @@ export function renderPlay(container, { profile }) {
           refresh();
         },
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          refresh();
+        }
+      });
   }
 
   const onVisible = () => {
     if (document.visibilityState === "visible") refresh();
   };
+  const onOnline = () => refresh();
   document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("online", onOnline);
 
   return () => {
     disposed = true;
     document.removeEventListener("visibilitychange", onVisible);
+    window.removeEventListener("online", onOnline);
     if (channel && sb) {
       sb.removeChannel(channel);
     }

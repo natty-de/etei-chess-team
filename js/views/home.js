@@ -8,6 +8,7 @@ import {
   formatEndReason,
   formatMode,
   formatPoints,
+  formatTimeControl,
   loadingState,
   shortResult,
 } from "../dom.js";
@@ -36,6 +37,12 @@ export async function renderHome(container) {
           style: "margin: 0.15rem 0 0;",
           text: "Standings and finished games",
         }),
+      ),
+      el(
+        "div",
+        { class: "row" },
+        el("a", { href: "#/computer", class: "btn btn-sm", text: "vs Computer" }),
+        el("a", { href: "#/analysis", class: "btn btn-sm btn-ghost", text: "Analysis" }),
       ),
     ),
   );
@@ -154,9 +161,11 @@ export async function renderHome(container) {
       for (const g of games) {
         const whiteName = profiles.get(g.white_id)?.display_name || "Unknown";
         const blackName = profiles.get(g.black_id)?.display_name || "Unknown";
+        const tc = formatTimeControl(g.time_initial_ms, g.time_increment_ms);
         const reason = formatEndReason(g.end_reason);
         const dateStr = formatDate(g.finished_at || g.created_at);
         const metaParts = [formatMode(g.mode)];
+        if (tc) metaParts.push(tc);
         if (reason) metaParts.push(reason);
         if (dateStr) metaParts.push(dateStr);
 
@@ -172,10 +181,12 @@ export async function renderHome(container) {
                 href: `#/game/${g.id}`,
                 text: `${whiteName} vs ${blackName}`,
               }),
-              el("span", {
-                class: "small dim",
-                text: metaParts.join(" · "),
-              }),
+              el(
+                "div",
+                { class: "row", style: "gap: 0.35rem;" },
+                el("span", { class: "small dim", text: metaParts.join(" · ") }),
+                g.edited_by_admin ? el("span", { class: "edited-tag", text: "edited by admin" }) : null,
+              ),
             ),
             el("a", {
               class: "result-pill",

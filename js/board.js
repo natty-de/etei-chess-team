@@ -1,9 +1,20 @@
+import { Chessground } from "../vendor/chessground/chessground.min.js";
 import { Chess, getCheckedKingSquare } from "./chess-engine.js";
 import { clear, el, showModal } from "./dom.js";
 import { createPieceSvg } from "./pieces.js";
+import { squareCornerPercent } from "./review-icons.js";
 
-const FILES = ["a", "b", "c", "d", "e", "f", "g", "h"];
-const RANKS = [8, 7, 6, 5, 4, 3, 2, 1];
+const INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+// High-contrast thick brushes for arrows (easily visible on both light and dark squares)
+const CUSTOM_BRUSHES = {
+  cyan: { key: "cyan", color: "#06b6d4", opacity: 0.96, lineWidth: 14 },
+  green: { key: "g", color: "#22c55e", opacity: 0.96, lineWidth: 14 },
+  amber: { key: "amber", color: "#f59e0b", opacity: 0.96, lineWidth: 14 },
+  red: { key: "r", color: "#ef4444", opacity: 0.96, lineWidth: 14 },
+  paleBlue: { key: "pb", color: "#06b6d4", opacity: 0.96, lineWidth: 14 },
+  paleGreen: { key: "pg", color: "#22c55e", opacity: 0.96, lineWidth: 14 },
+};
 
 export function askPromotion(color) {
   const choices = [
@@ -17,7 +28,6 @@ export function askPromotion(color) {
     let settled = false;
     const grid = el("div", { class: "promo-grid" });
 
-    // Close modal directly when a promotion piece is picked
     const finish = (value) => {
       if (settled) return;
       settled = true;
@@ -54,170 +64,339 @@ export function askPromotion(color) {
   });
 }
 
-/**
- * Creates a reusable tap-to-move chess board component backed by a CSS grid.
- */
-export function createBoard() {
-  const wrap = el("div", { class: "chess-board-wrap" });
-  const grid = el("div", { class: "chess-board", role: "grid", "aria-label": "Chess board" });
-  wrap.appendChild(grid);
+function buildDests(chess) {
+  const dests = new Map();
+  const moves = chess.moves({ verbose: true });
+  for (const m of moves) {
+    if (!dests.has(m.from)) dests.set(m.from, []);
+    const list = dests.get(m.from);
+    if (!list.includes(m.to)) list.push(m.to);
+  }
+  return dests;
+}
+
+function sameLastMove(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.from === b.from && a.to === b.to;
+}
+
+function arrowsKey(arrows) {
+  if (!arrows || arrows.length === 0) return "";
+  return arrows.map((s) => `${s.orig}:${s.dest}:${s.brush || ""}`).join(",");
+}
+
+export function createBoard(initialOptions = {}) {
+  const wrap = el("div", { class: "cg-board-wrap" });
+  const cgEl = el("div", { class: "cg-wrap" });
+  const badgeLayer = el("div", { class: "board-badge-layer", "aria-hidden": "true" });
+  wrap.appendChild(cgEl);
+  wrap.appendChild(badgeLayer);
 
   let state = {
-    fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    fen: INITIAL_FEN,
     orientation: "w",
     interactive: false,
-    allowedColor: null, // 'w', 'b', or 'both'
+    allowedColor: null,
     lastMove: null,
-    selected: null,
-    legalTargets: new Map(), // square -> array of verbose moves
+    arrows: [],
     onMove: null,
+    ...initialOptions,
   };
 
-  function buildChess() {
+  let badgeSpec = null; // { square, node }
+  let applied = null;
+  let cg = null;
+  let handlingMove = false;
+  let resizeObserver = null;
+  let lastWidth = 0;
+  let lastHeight = 0;
+
+  function buildChess(fen = state.fen) {
     const c = new Chess();
     try {
-      c.load(state.fen);
+      c.load(fen);
     } catch {
-      // Leave starting position if FEN invalid
+      // Fallback
     }
     return c;
   }
 
-  function clearSelection() {
-    state.selected = null;
-    state.legalTargets = new Map();
+  function renderBadge() {
+    clear(badgeLayer);
+    if (!badgeSpec || !badgeSpec.square || !badgeSpec.node) return;
+    const pos = squareCornerPercent(badgeSpec.square, state.orientation);
+    if (!pos) return;
+    const holder = el(
+      "div",
+      {
+        class: "square-corner-badge",
+        style: `left: ${pos.leftPct}%; top: ${pos.topPct}%;`,
+      },
+      badgeSpec.node,
+    );
+    badgeLayer.appendChild(holder);
   }
 
-  function canSelectPiece(piece) {
-    if (!state.interactive || !piece) return false;
+  function computeFullConfig() {
     const chess = buildChess();
-    if (piece.color !== chess.turn()) return false;
-    if (state.allowedColor === "both") return true;
-    return piece.color === state.allowedColor;
-  }
+    const turn = chess.turn();
+    const turnColor = turn === "w" ? "white" : "black";
+    const orientation = state.orientation === "b" ? "black" : "white";
+    const checkSq = getCheckedKingSquare(chess);
 
-  async function onSquareClick(square) {
-    if (!state.interactive) return;
-
-    const chess = buildChess();
-    const piece = chess.get(square);
-
-    if (state.selected) {
-      if (square === state.selected) {
-        clearSelection();
-        render();
-        return;
-      }
-
-      const moves = state.legalTargets.get(square);
-      if (moves && moves.length > 0) {
-        const needsPromo = moves.some((m) => m.flags.includes("p"));
-        let promotion;
-        if (needsPromo) {
-          promotion = await askPromotion(chess.turn());
-          if (!promotion) return;
-        }
-        const from = state.selected;
-        clearSelection();
-        render();
-        if (typeof state.onMove === "function") {
-          state.onMove({ from, to: square, promotion });
-        }
-        return;
+    let movableColor;
+    let dests = new Map();
+    if (state.interactive) {
+      if (state.allowedColor === "both" || state.allowedColor === turn) {
+        movableColor = turnColor;
+        dests = buildDests(chess);
       }
     }
 
-    if (canSelectPiece(piece)) {
-      state.selected = square;
-      const verboseMoves = chess.moves({ square, verbose: true });
-      const map = new Map();
-      for (const m of verboseMoves) {
-        if (!map.has(m.to)) map.set(m.to, []);
-        map.get(m.to).push(m);
+    return {
+      meta: {
+        fen: state.fen,
+        orientation,
+        interactive: state.interactive,
+        allowedColor: state.allowedColor,
+        lastMove: state.lastMove ? { ...state.lastMove } : null,
+        checkSq: checkSq || false,
+        arrowsKey: arrowsKey(state.arrows),
+      },
+      cfg: {
+        fen: state.fen,
+        orientation,
+        turnColor,
+        coordinates: true,
+        autoCastle: true,
+        check: checkSq || false,
+        lastMove: state.lastMove ? [state.lastMove.from, state.lastMove.to] : undefined,
+        viewOnly: false,
+        highlight: {
+          lastMove: true,
+          check: true,
+        },
+        animation: {
+          enabled: true,
+          duration: 180,
+        },
+        movable: {
+          free: false,
+          color: movableColor,
+          dests,
+          showDests: true,
+          rookCastle: false,
+          events: {
+            after: handleMove,
+          },
+        },
+        draggable: {
+          enabled: state.interactive,
+          showGhost: true,
+        },
+        selectable: {
+          enabled: state.interactive,
+        },
+        premovable: {
+          enabled: false,
+        },
+        drawable: {
+          enabled: true,
+          brushes: CUSTOM_BRUSHES,
+          autoShapes: state.arrows || [],
+        },
+      },
+    };
+  }
+
+  function scheduleRedraw() {
+    window.requestAnimationFrame(() => {
+      if (!cg) return;
+      const rect = cgEl.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        cg.redrawAll();
       }
-      state.legalTargets = map;
-      render();
+    });
+  }
+
+  function ensureResizeObserver() {
+    if (resizeObserver || typeof ResizeObserver === "undefined") return;
+    resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry || !cg) return;
+      const w = Math.round(entry.contentRect.width);
+      const h = Math.round(entry.contentRect.height);
+      if (w > 0 && h > 0 && (w !== lastWidth || h !== lastHeight)) {
+        lastWidth = w;
+        lastHeight = h;
+        cg.redrawAll();
+      }
+    });
+    resizeObserver.observe(wrap);
+  }
+
+  async function handleMove(orig, dest) {
+    if (handlingMove || !state.interactive) return;
+    handlingMove = true;
+
+    try {
+      const chess = buildChess();
+      const legal = chess.moves({ square: orig, verbose: true }).filter((m) => m.to === dest);
+      if (legal.length === 0) {
+        syncBoard(true);
+        return;
+      }
+
+      const needsPromo = legal.some((m) => m.flags.includes("p"));
+      let promotion;
+      if (needsPromo) {
+        promotion = await askPromotion(chess.turn());
+        if (!promotion) {
+          syncBoard(true);
+          return;
+        }
+      }
+
+      const appliedMove = chess.move(
+        promotion ? { from: orig, to: dest, promotion } : { from: orig, to: dest },
+      );
+      if (!appliedMove) {
+        syncBoard(true);
+        return;
+      }
+
+      const nextFen = chess.fen();
+      const nextLastMove = { from: orig, to: dest };
+      if (applied && !needsPromo) {
+        applied.fen = nextFen;
+        applied.lastMove = nextLastMove;
+      }
+
+      if (typeof state.onMove === "function") {
+        const payload = {
+          from: orig,
+          to: dest,
+          promotion,
+          move: appliedMove,
+          nextFen,
+        };
+        window.setTimeout(() => {
+          if (typeof state.onMove === "function") {
+            state.onMove(payload);
+          }
+        }, 0);
+      }
+    } finally {
+      handlingMove = false;
+    }
+  }
+
+  function syncBoard(force = false) {
+    const { meta, cfg } = computeFullConfig();
+
+    if (!cg) {
+      cg = Chessground(cgEl, cfg);
+      applied = meta;
+      ensureResizeObserver();
+      scheduleRedraw();
+      renderBadge();
+      return;
+    }
+
+    if (!force && applied) {
+      const fenChanged = meta.fen !== applied.fen;
+      const orientChanged = meta.orientation !== applied.orientation;
+      const interactChanged =
+        meta.interactive !== applied.interactive || meta.allowedColor !== applied.allowedColor;
+      const lastMoveChanged = !sameLastMove(meta.lastMove, applied.lastMove);
+      const checkChanged = meta.checkSq !== applied.checkSq;
+      const arrowsChanged = meta.arrowsKey !== applied.arrowsKey;
+
+      if (!fenChanged && !orientChanged && !interactChanged && !lastMoveChanged && !checkChanged && !arrowsChanged) {
+        return;
+      }
+
+      const patch = {};
+      if (fenChanged) patch.fen = cfg.fen;
+      if (orientChanged) patch.orientation = cfg.orientation;
+      if (fenChanged || interactChanged) {
+        patch.turnColor = cfg.turnColor;
+        patch.movable = cfg.movable;
+        patch.draggable = cfg.draggable;
+        patch.selectable = cfg.selectable;
+      }
+      if (fenChanged || lastMoveChanged) patch.lastMove = cfg.lastMove;
+      if (fenChanged || checkChanged) patch.check = cfg.check;
+      if (arrowsChanged) cg.setAutoShapes(state.arrows || []);
+
+      if (Object.keys(patch).length > 0) {
+        cg.set(patch);
+      }
+      applied = meta;
+      if (orientChanged) renderBadge();
     } else {
-      clearSelection();
-      render();
+      cg.set(cfg);
+      applied = meta;
+      renderBadge();
+    }
+
+    const rect = cgEl.getBoundingClientRect();
+    const w = Math.round(rect.width);
+    const h = Math.round(rect.height);
+    if (w > 0 && h > 0 && (w !== lastWidth || h !== lastHeight)) {
+      lastWidth = w;
+      lastHeight = h;
+      cg.redrawAll();
     }
   }
 
-  function render() {
-    clear(grid);
-    const chess = buildChess();
-    const board = chess.board();
-    const checkSquare = getCheckedKingSquare(chess);
-
-    const displayRanks = state.orientation === "w" ? RANKS : [...RANKS].reverse();
-    const displayFiles = state.orientation === "w" ? FILES : [...FILES].reverse();
-
-    for (let rIdx = 0; rIdx < 8; rIdx++) {
-      const rank = displayRanks[rIdx];
-      const boardRow = 8 - rank;
-
-      for (let fIdx = 0; fIdx < 8; fIdx++) {
-        const file = displayFiles[fIdx];
-        const boardCol = FILES.indexOf(file);
-        const sq = `${file}${rank}`;
-        const isDark = (boardRow + boardCol) % 2 === 1;
-        const piece = board[boardRow][boardCol];
-
-        const classes = ["square", isDark ? "dark" : "light"];
-        if (!state.interactive) classes.push("readonly");
-        if (state.lastMove && (state.lastMove.from === sq || state.lastMove.to === sq)) {
-          classes.push("last-move");
-        }
-        if (state.selected === sq) {
-          classes.push("selected");
-        }
-        if (checkSquare === sq) {
-          classes.push("in-check");
-        }
-
-        const btn = el("button", {
-          type: "button",
-          class: classes.join(" "),
-          dataset: { square: sq },
-          "aria-label": piece
-            ? `${sq} ${piece.color === "w" ? "white" : "black"} ${piece.type}`
-            : sq,
-          onClick: () => onSquareClick(sq),
-        });
-
-        if (fIdx === 0) {
-          btn.appendChild(el("span", { class: "coord-rank", text: String(rank) }));
-        }
-        if (rIdx === 7) {
-          btn.appendChild(el("span", { class: "coord-file", text: file }));
-        }
-
-        if (piece) {
-          btn.appendChild(createPieceSvg(piece.type, piece.color));
-        }
-
-        if (state.legalTargets.has(sq)) {
-          btn.appendChild(el("span", { class: piece ? "move-ring" : "move-dot" }));
-        }
-
-        grid.appendChild(btn);
-      }
-    }
-  }
-
-  function update(next) {
-    const fenChanged = next.fen !== undefined && next.fen !== state.fen;
+  function update(next, { force = false } = {}) {
     state = { ...state, ...next };
-    if (fenChanged || !state.interactive) {
-      clearSelection();
-    }
-    render();
+    syncBoard(force);
   }
 
-  render();
+  function redrawAll() {
+    if (cg) cg.redrawAll();
+    scheduleRedraw();
+    renderBadge();
+  }
+
+  function setArrows(arrows) {
+    const nextArrows = arrows || [];
+    const nextKey = arrowsKey(nextArrows);
+    state.arrows = nextArrows;
+    if (applied && applied.arrowsKey === nextKey) return;
+    if (applied) applied.arrowsKey = nextKey;
+    if (cg) cg.setAutoShapes(nextArrows);
+  }
+
+  function setBadge(square, iconNode) {
+    badgeSpec = square && iconNode ? { square, node: iconNode } : null;
+    renderBadge();
+  }
+
+  function destroy() {
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+    if (cg) {
+      cg.destroy();
+      cg = null;
+    }
+    applied = null;
+    badgeSpec = null;
+  }
+
+  syncBoard(true);
 
   return {
     element: wrap,
     update,
+    redrawAll,
+    setArrows,
+    setBadge,
+    destroy,
   };
 }

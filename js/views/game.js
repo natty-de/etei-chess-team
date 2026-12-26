@@ -1,17 +1,28 @@
 import { createBoard } from "../board.js";
 import { buildReplaySnapshots, loadChess, pairMoves } from "../chess-engine.js";
+import { createMuteButton } from "../components.js";
 import {
   alertBox,
   clear,
   confirmDialog,
   el,
+  formatClock,
   formatDateTime,
   formatEndReason,
   formatMode,
   formatResultLabel,
+  formatTimeControl,
   loadingState,
   shortResult,
 } from "../dom.js";
+import {
+  buildGamePgn,
+  buildMoveListText,
+  copyText,
+  downloadBoardPng,
+  downloadFile,
+} from "../export.js";
+import { playSound } from "../sound.js";
 import {
   fetchGameById,
   fetchProfilesByIds,
@@ -27,16 +38,33 @@ export function renderGame(container, gameId, { profile }) {
 
   let disposed = false;
   let channel = null;
-  let timer = null;
+  let timeoutCheckInFlight = false;
+  let abortRefreshTimer = null;
+  let clockTimer = null;
   let currentGame = null;
   let profiles = new Map();
   let busy = false;
+  let hasConnectedOnce = false;
 
-  // Replay & UI state preserved across re-renders of the same game
-  let replayPly = null;
+  // Monotonic server timestamp tracking to ignore duplicate/stale Realtime events
+  let lastAppliedUpdatedAtMs = 0;
+  let lastAppliedSignature = "";
+  let serverOffsetMs = 0;
+
+  // Persistent UI state
+  let replayPly = null; // null = follow latest move
   let flipped = false;
-  let boardEntryMode = "moves"; // 'moves' or 'result' (on-board challenger only)
+  let boardEntryMode = "moves"; // 'moves' | 'result' (on-board challenger)
   let resultOnlyPick = "1-0";
+
+  // Persistent board shell references (so board NEVER rebuilds on moves/events/ticks)
+  let shell = null;
+  let nonBoardKind = null; // 'invited' | 'closed' | 'result_only' | 'error' | null
+  let lastSnapshots = [];
+  let lastControlsKey = "";
+  let lastMovesKey = "";
+  let lastHeaderKey = "";
+  let lastBarKey = "";
 
   const idNum = Number(gameId);
   if (!Number.isInteger(idNum) || idNum <= 0) {
@@ -53,14 +81,179 @@ export function renderGame(container, gameId, { profile }) {
   }
 
   const msgSlot = el("div");
+  const exportFeedback = el("span", { class: "small", style: "color: var(--cyan-bright);" });
 
   function setMsg(text, kind = "error") {
     clear(msgSlot);
     if (text) msgSlot.appendChild(alertBox(text, kind));
   }
 
+  function showExportMsg(msg) {
+    exportFeedback.textContent = msg;
+    window.setTimeout(() => {
+      if (exportFeedback.textContent === msg) exportFeedback.textContent = "";
+    }, 2200);
+  }
+
   function nameOf(id) {
     return profiles.get(id)?.display_name || "Unknown";
+  }
+
+  function gameSignature(g) {
+    return [
+      g.status,
+      g.fen,
+      g.result || "",
+      g.end_reason || "",
+      g.draw_offer_by || "",
+      g.abort_request_by || "",
+      g.white_time_ms ?? "",
+      g.black_time_ms ?? "",
+      g.turn_started_at || "",
+      g.edited_at || "",
+    ].join("|");
+  }
+
+  function recordServerTime(serverNowIso) {
+    if (!serverNowIso) return;
+    const ms = Date.parse(serverNowIso);
+    if (Number.isFinite(ms)) serverOffsetMs = ms - Date.now();
+  }
+
+  function getServerNowMs() {
+    return Date.now() + serverOffsetMs;
+  }
+
+  function playMoveSoundFromPgn(pgn, fen) {
+    try {
+      const chess = loadChess(pgn, fen);
+      if (chess.isGameOver()) playSound("end");
+      else if (chess.inCheck()) playSound("check");
+      else {
+        const hist = chess.history({ verbose: true });
+        const last = hist[hist.length - 1];
+        if (last && (last.flags.includes("c") || last.flags.includes("e"))) {
+          playSound("capture");
+        } else {
+          playSound("move");
+        }
+      }
+    } catch {
+      playSound("move");
+    }
+  }
+
+  function applyIncomingGame(nextGame, { fromRealtime = false } = {}) {
+    if (!nextGame) return false;
+    const nextMs = nextGame.updated_at ? Date.parse(nextGame.updated_at) : 0;
+    const nextSig = gameSignature(nextGame);
+
+    if (fromRealtime) {
+      if (nextMs && lastAppliedUpdatedAtMs && nextMs < lastAppliedUpdatedAtMs) {
+        return false;
+      }
+      if (nextMs && nextMs === lastAppliedUpdatedAtMs && nextSig === lastAppliedSignature) {
+        return false;
+      }
+    }
+
+    const prevGame = currentGame;
+    currentGame = nextGame;
+    if (nextMs && nextMs >= lastAppliedUpdatedAtMs) lastAppliedUpdatedAtMs = nextMs;
+    lastAppliedSignature = nextSig;
+
+    if (fromRealtime && prevGame) {
+      if (prevGame.status === "active" && nextGame.status === "finished") {
+        playSound("end");
+      } else if (prevGame.fen !== nextGame.fen && nextGame.pgn) {
+        playMoveSoundFromPgn(nextGame.pgn, nextGame.fen);
+      }
+    }
+    return true;
+  }
+
+  function disposeShell() {
+    if (shell) {
+      shell.board.destroy();
+      shell = null;
+    }
+    lastControlsKey = "";
+    lastMovesKey = "";
+    lastHeaderKey = "";
+    lastBarKey = "";
+  }
+
+  function computeDisplayedClocks(game) {
+    if (game.time_initial_ms === null || game.time_initial_ms === undefined) return null;
+    let whiteMs = game.white_time_ms ?? game.time_initial_ms;
+    let blackMs = game.black_time_ms ?? game.time_initial_ms;
+    let runningColor = null;
+
+    if (game.status === "active" && game.mode === "online" && game.turn_started_at) {
+      const turn = (game.fen.split(" ")[1] || "w") === "b" ? "b" : "w";
+      runningColor = turn;
+      const startedMs = Date.parse(game.turn_started_at);
+      if (Number.isFinite(startedMs)) {
+        const elapsed = Math.max(0, getServerNowMs() - startedMs);
+        if (turn === "w") whiteMs = Math.max(0, whiteMs - elapsed);
+        else blackMs = Math.max(0, blackMs - elapsed);
+      }
+    }
+    return { whiteMs, blackMs, runningColor };
+  }
+
+  function tickClocks() {
+    if (disposed || !shell || !currentGame) return;
+    const g = currentGame;
+    const c = computeDisplayedClocks(g);
+    if (!c) return;
+
+    if (shell.whiteClockEl) {
+      shell.whiteClockEl.textContent = formatClock(c.whiteMs);
+      shell.whiteClockEl.classList.toggle("running", c.runningColor === "w");
+      shell.whiteClockEl.classList.toggle("low", c.whiteMs <= 20000);
+    }
+    if (shell.blackClockEl) {
+      shell.blackClockEl.textContent = formatClock(c.blackMs);
+      shell.blackClockEl.classList.toggle("running", c.runningColor === "b");
+      shell.blackClockEl.classList.toggle("low", c.blackMs <= 20000);
+    }
+
+    const isParticipant = profile && (g.white_id === profile.id || g.black_id === profile.id);
+    if (
+      isParticipant &&
+      g.status === "active" &&
+      g.mode === "online" &&
+      g.turn_started_at &&
+      ((c.runningColor === "w" && c.whiteMs <= 0) || (c.runningColor === "b" && c.blackMs <= 0))
+    ) {
+      triggerTimeoutCheck();
+    }
+  }
+
+  async function triggerTimeoutCheck() {
+    if (timeoutCheckInFlight || disposed || !currentGame) return;
+    const isParticipant = profile && (currentGame.white_id === profile.id || currentGame.black_id === profile.id);
+    if (!isParticipant || currentGame.status !== "active" || currentGame.time_initial_ms === null) return;
+
+    timeoutCheckInFlight = true;
+    try {
+      const res = await gameAction({ action: "check_timeout", game_id: currentGame.id });
+      if (disposed) return;
+      recordServerTime(res?.server_now);
+      if (res?.game) {
+        const changed = res.flagged || res.game.status !== currentGame.status;
+        applyIncomingGame(res.game);
+        if (changed) {
+          if (res.flagged) playSound("end");
+          syncView();
+        }
+      }
+    } catch {
+      // retry next tick
+    } finally {
+      timeoutCheckInFlight = false;
+    }
   }
 
   async function runAction(payload, okText = null) {
@@ -70,63 +263,307 @@ export function renderGame(container, gameId, { profile }) {
     try {
       const data = await gameAction(payload);
       if (disposed) return;
+      recordServerTime(data?.server_now);
       if (data?.game) {
-        currentGame = data.game;
+        applyIncomingGame(data.game);
         replayPly = null;
-        renderCurrent();
+        syncView();
       }
       if (okText) setMsg(okText, "info");
     } catch (err) {
       if (disposed) return;
       if (err.status === 409) {
-        await loadAndRender(false);
+        await loadAndSync(false);
       }
       setMsg(err.message || "Action failed.", "error");
     } finally {
       busy = false;
-      if (!disposed && currentGame) {
-        renderCurrent();
-      }
+      if (!disposed && currentGame) syncView();
     }
   }
 
-  function buildMovesPanel(snapshots, activePly, onSelectPly) {
-    if (snapshots.length <= 1) {
-      return el("div", { class: "small dim", text: "No moves yet." });
+  async function sendOptimisticMove({ from, to, promotion, nextFen }) {
+    if (busy || !currentGame) return;
+    const prevGame = { ...currentGame };
+    const prevUpdatedAtMs = lastAppliedUpdatedAtMs;
+    const prevSig = lastAppliedSignature;
+    const expectedFen = prevGame.fen;
+
+    let optimisticPgn = prevGame.pgn;
+    try {
+      const c = loadChess(prevGame.pgn, prevGame.fen);
+      const played = c.move(promotion ? { from, to, promotion } : { from, to });
+      if (!played) return;
+      optimisticPgn = c.pgn();
+
+      if (c.isGameOver()) playSound("end");
+      else if (c.inCheck()) playSound("check");
+      else if (played.flags.includes("c") || played.flags.includes("e")) playSound("capture");
+      else playSound("move");
+    } catch {
+      return;
     }
-    const pairs = pairMoves(snapshots);
-    const list = el("div", { class: "moves-list" });
-    for (const pair of pairs) {
-      list.appendChild(el("span", { class: "move-num", text: `${pair.moveNumber}.` }));
-      if (pair.white) {
-        const wBtn = el("button", {
-          type: "button",
-          class: `move-btn${activePly === pair.white.ply ? " active" : ""}`,
-          text: pair.white.san,
-          onClick: onSelectPly ? () => onSelectPly(pair.white.ply) : undefined,
-        });
-        if (!onSelectPly) wBtn.disabled = true;
-        list.appendChild(wBtn);
-      } else {
-        list.appendChild(el("span"));
+
+    busy = true;
+    setMsg("");
+    replayPly = null;
+
+    currentGame = {
+      ...prevGame,
+      fen: nextFen,
+      pgn: optimisticPgn,
+    };
+    syncView();
+
+    try {
+      const data = await gameAction({
+        action: "move",
+        game_id: prevGame.id,
+        from,
+        to,
+        promotion,
+        expected_fen: expectedFen,
+      });
+      if (disposed) return;
+      recordServerTime(data?.server_now);
+      if (data?.game) {
+        applyIncomingGame(data.game);
+        replayPly = null;
       }
-      if (pair.black) {
-        const bBtn = el("button", {
-          type: "button",
-          class: `move-btn${activePly === pair.black.ply ? " active" : ""}`,
-          text: pair.black.san,
-          onClick: onSelectPly ? () => onSelectPly(pair.black.ply) : undefined,
-        });
-        if (!onSelectPly) bBtn.disabled = true;
-        list.appendChild(bBtn);
+    } catch (err) {
+      if (disposed) return;
+      currentGame = prevGame;
+      lastAppliedUpdatedAtMs = prevUpdatedAtMs;
+      lastAppliedSignature = prevSig;
+      if (err.status === 409) {
+        await loadAndSync(false);
       } else {
-        list.appendChild(el("span"));
+        syncView();
       }
+      setMsg(err.message || "Move rejected by server and rolled back.", "error");
+    } finally {
+      busy = false;
+      if (!disposed && currentGame) syncView();
     }
-    return list;
   }
 
-  function playerBar(playerId, color, isTurn) {
+  function getActivePly(snapshots) {
+    if (snapshots.length === 0) return 0;
+    if (replayPly === null || replayPly >= snapshots.length) {
+      return snapshots.length - 1;
+    }
+    if (replayPly < 0) return 0;
+    return replayPly;
+  }
+
+  function stepPly(deltaOrAbsolute, isAbsolute = false) {
+    if (!lastSnapshots.length) return;
+    const maxPly = lastSnapshots.length - 1;
+    const cur = getActivePly(lastSnapshots);
+    const next = isAbsolute
+      ? Math.max(0, Math.min(maxPly, deltaOrAbsolute))
+      : Math.max(0, Math.min(maxPly, cur + deltaOrAbsolute));
+    if (next === cur) return;
+    replayPly = next === maxPly ? null : next;
+    if (!isAbsolute) playSound("move");
+    syncView();
+  }
+
+  function buildExportBar(getSnapFn) {
+    return el(
+      "div",
+      { class: "stack-sm" },
+      el(
+        "div",
+        { class: "export-row" },
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: "Copy PGN",
+          onClick: async () => {
+            if (!currentGame) return;
+            const ok = await copyText(buildGamePgn(currentGame, nameOf(currentGame.white_id), nameOf(currentGame.black_id)));
+            showExportMsg(ok ? "PGN copied!" : "Copy failed");
+          },
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: "Download .pgn",
+          onClick: () => {
+            if (!currentGame) return;
+            downloadFile(
+              `game-${currentGame.id}.pgn`,
+              buildGamePgn(currentGame, nameOf(currentGame.white_id), nameOf(currentGame.black_id)),
+              "application/x-chess-pgn",
+            );
+          },
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: "Copy FEN",
+          onClick: async () => {
+            if (!currentGame) return;
+            const snap = getSnapFn();
+            const ok = await copyText(snap?.fen || currentGame.fen);
+            showExportMsg(ok ? "FEN copied!" : "Copy failed");
+          },
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: "Copy moves",
+          onClick: async () => {
+            if (!currentGame) return;
+            const text = buildMoveListText(currentGame.pgn);
+            const ok = await copyText(text || shortResult(currentGame.result));
+            showExportMsg(ok ? "Moves copied!" : "Copy failed");
+          },
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: "Board PNG",
+          onClick: () => {
+            if (!currentGame) return;
+            const snap = getSnapFn();
+            downloadBoardPng({
+              fen: snap?.fen || currentGame.fen,
+              orientation: getOrientation(currentGame),
+              lastMove: snap?.lastMove || null,
+              whiteName: nameOf(currentGame.white_id),
+              blackName: nameOf(currentGame.black_id),
+              result: shortResult(currentGame.result),
+              filename: `game-${currentGame.id}.png`,
+            });
+          },
+        }),
+      ),
+      exportFeedback,
+    );
+  }
+
+  function getOrientation(game) {
+    const myColor = game.white_id === profile?.id ? "w" : game.black_id === profile?.id ? "b" : null;
+    if (game.status === "active" && game.mode === "online" && myColor === "b") {
+      return flipped ? "w" : "b";
+    }
+    return flipped ? "b" : "w";
+  }
+
+  /**
+   * Mounts the ONE persistent unified game layout used by ALL board screens:
+   * active online, active on-board, awaiting confirmation, and finished replay.
+   */
+  function ensureShellMounted() {
+    if (shell) return shell;
+    nonBoardKind = null;
+
+    const board = createBoard({ interactive: false });
+    const topBarSlot = el("div");
+    const bottomBarSlot = el("div");
+    const headerBadges = el("div", { class: "row" });
+    const statusEl = el("div", { style: "font-weight: 600;" });
+    const alertSlot = el("div", { class: "stack-sm" });
+    const modeControlsSlot = el("div", { class: "stack-sm" });
+    const counterEl = el("span", { class: "small muted" });
+    const movesSlot = el("div");
+    const backLink = el("a", { class: "btn btn-sm btn-ghost", href: "#/", text: "Back to home" });
+
+    const whiteClockEl = el("span", { class: "clock" });
+    const blackClockEl = el("span", { class: "clock" });
+
+    const firstBtn = el("button", { type: "button", class: "btn btn-sm", text: "« Start", onClick: () => stepPly(0, true) });
+    const prevBtn = el("button", { type: "button", class: "btn btn-sm", text: "‹ Back", onClick: () => stepPly(-1) });
+    const nextBtn = el("button", { type: "button", class: "btn btn-sm", text: "Forward ›", onClick: () => stepPly(1) });
+    const endBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm",
+      text: "End »",
+      onClick: () => stepPly(Math.max(0, lastSnapshots.length - 1), true),
+    });
+
+    const flipBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-ghost",
+      text: "Flip",
+      onClick: () => {
+        flipped = !flipped;
+        syncView();
+      },
+    });
+
+    const exportBar = buildExportBar(() => {
+      const ply = getActivePly(lastSnapshots);
+      return lastSnapshots[ply] || null;
+    });
+
+    const sidebar = el(
+      "div",
+      { class: "card stack-sm" },
+      // 1. Consistent Header (badges + Flip + Sound)
+      el(
+        "div",
+        { class: "row-between" },
+        headerBadges,
+        el("div", { class: "row" }, flipBtn, createMuteButton()),
+      ),
+      // 2. Status line
+      statusEl,
+      // 3. Alerts / negotiations
+      alertSlot,
+      // 4. Mode-specific buttons (online: draw/abort/resign; board: undo/save result/resign; finished: review)
+      modeControlsSlot,
+      el("div", { class: "divider" }),
+      // 5. Consistent Replay controls
+      el("div", { class: "replay-controls" }, firstBtn, prevBtn, nextBtn, endBtn),
+      el("div", { class: "row-between" }, counterEl),
+      // 6. Consistent Clickable Move List
+      movesSlot,
+      el("div", { class: "divider" }),
+      // 7. Consistent Export bar
+      exportBar,
+      // 8. Back link
+      el("div", { class: "row", style: "margin-top: 0.25rem;" }, backLink),
+    );
+
+    const layout = el(
+      "div",
+      { class: "game-layout has-sidebar" },
+      el("div", { class: "board-shell" }, topBarSlot, board.element, bottomBarSlot),
+      sidebar,
+    );
+
+    clear(container);
+    container.appendChild(el("div", { class: "stack" }, msgSlot, layout));
+
+    shell = {
+      board,
+      topBarSlot,
+      bottomBarSlot,
+      headerBadges,
+      statusEl,
+      alertSlot,
+      modeControlsSlot,
+      firstBtn,
+      prevBtn,
+      nextBtn,
+      endBtn,
+      counterEl,
+      movesSlot,
+      backLink,
+      whiteClockEl,
+      blackClockEl,
+    };
+    return shell;
+  }
+
+  function makePlayerBar(playerId, color, isTurn, showClock) {
+    const right = showClock
+      ? color === "w" ? shell.whiteClockEl : shell.blackClockEl
+      : isTurn ? el("span", { class: "badge badge-cyan", text: "Turn" }) : null;
+
     return el(
       "div",
       { class: `player-bar${isTurn ? " turn" : ""}` },
@@ -140,695 +577,547 @@ export function renderGame(container, gameId, { profile }) {
           text: nameOf(playerId),
         }),
       ),
-      isTurn ? el("span", { class: "badge badge-cyan", text: "Turn" }) : null,
+      right,
     );
   }
 
-  function renderFinishedOrReplay(game, headerNode, extraSidebarNode = null) {
-    const snapshots = buildReplaySnapshots(game.pgn);
-    const hasMoves = snapshots.length > 1;
-    const isResultOnly = game.end_reason === "result_only" || !hasMoves;
+  function updateMovesList(snapshots, activePly) {
+    const key = `${snapshots.length}:${activePly}:${snapshots[snapshots.length - 1]?.san || ""}`;
+    if (key === lastMovesKey) return;
+    lastMovesKey = key;
 
-    if (isResultOnly) {
-      const box = el(
-        "div",
-        { class: "card stack" },
-        headerNode,
-        el(
-          "div",
-          { class: "result-only-box stack-sm" },
-          el("div", { class: "result-only-score", text: shortResult(game.result) }),
-          el("div", { style: "font-weight: 600;", text: formatResultLabel(game.result) }),
-          el(
-            "div",
-            { class: "small muted" },
-            el("a", { href: `#/player/${game.white_id}`, text: nameOf(game.white_id) }),
-            " (White) vs ",
-            el("a", { href: `#/player/${game.black_id}`, text: nameOf(game.black_id) }),
-            " (Black)",
-          ),
-          el("div", {
-            class: "small dim",
-            text: game.end_reason === "result_only"
-              ? "Result-only game (no moves recorded)"
-              : "No moves recorded",
-          }),
-        ),
-        extraSidebarNode,
-        el("div", { class: "row" }, el("a", { href: "#/", class: "btn btn-ghost", text: "Back to home" })),
-      );
-      clear(container);
-      container.appendChild(el("div", { class: "stack" }, msgSlot, box));
+    clear(shell.movesSlot);
+    if (snapshots.length <= 1) {
+      shell.movesSlot.appendChild(el("div", { class: "small dim", text: "No moves yet." }));
       return;
     }
 
-    if (replayPly === null || replayPly >= snapshots.length) {
-      replayPly = snapshots.length - 1;
-    }
-    if (replayPly < 0) replayPly = 0;
+    const pairs = pairMoves(snapshots);
+    const list = el("div", { class: "moves-list" });
+    let activeBtn = null;
 
-    const board = createBoard();
-    let activeFlip = flipped;
-
-    const topBarSlot = el("div");
-    const bottomBarSlot = el("div");
-    const movesSlot = el("div");
-    const counterEl = el("span", { class: "small muted" });
-
-    const firstBtn = el("button", { type: "button", class: "btn btn-sm", text: "«", title: "First", "aria-label": "First position" });
-    const prevBtn = el("button", { type: "button", class: "btn btn-sm", text: "‹", title: "Previous", "aria-label": "Previous move" });
-    const nextBtn = el("button", { type: "button", class: "btn btn-sm", text: "›", title: "Next", "aria-label": "Next move" });
-    const lastBtn = el("button", { type: "button", class: "btn btn-sm", text: "»", title: "Last", "aria-label": "Last position" });
-
-    function updateReplay() {
-      const snap = snapshots[replayPly];
-      board.update({
-        fen: snap.fen,
-        orientation: activeFlip ? "b" : "w",
-        interactive: false,
-        lastMove: snap.lastMove,
-      });
-
-      clear(topBarSlot);
-      clear(bottomBarSlot);
-      if (activeFlip) {
-        topBarSlot.appendChild(playerBar(game.white_id, "w", false));
-        bottomBarSlot.appendChild(playerBar(game.black_id, "b", false));
-      } else {
-        topBarSlot.appendChild(playerBar(game.black_id, "b", false));
-        bottomBarSlot.appendChild(playerBar(game.white_id, "w", false));
+    for (const pair of pairs) {
+      list.appendChild(el("span", { class: "move-num", text: `${pair.moveNumber}.` }));
+      for (const sideSnap of [pair.white, pair.black]) {
+        if (!sideSnap) {
+          list.appendChild(el("span"));
+          continue;
+        }
+        const isActive = activePly === sideSnap.ply;
+        const btn = el("button", {
+          type: "button",
+          class: `move-btn${isActive ? " active" : ""}`,
+          text: sideSnap.san,
+          onClick: () => stepPly(sideSnap.ply, true),
+        });
+        if (isActive) activeBtn = btn;
+        list.appendChild(btn);
       }
-
-      firstBtn.disabled = replayPly === 0;
-      prevBtn.disabled = replayPly === 0;
-      nextBtn.disabled = replayPly === snapshots.length - 1;
-      lastBtn.disabled = replayPly === snapshots.length - 1;
-      counterEl.textContent = `Move ${replayPly} / ${snapshots.length - 1}`;
-
-      clear(movesSlot);
-      movesSlot.appendChild(
-        buildMovesPanel(snapshots, replayPly, (ply) => {
-          replayPly = ply;
-          updateReplay();
-        }),
-      );
     }
-
-    firstBtn.addEventListener("click", () => {
-      replayPly = 0;
-      updateReplay();
-    });
-    prevBtn.addEventListener("click", () => {
-      if (replayPly > 0) replayPly--;
-      updateReplay();
-    });
-    nextBtn.addEventListener("click", () => {
-      if (replayPly < snapshots.length - 1) replayPly++;
-      updateReplay();
-    });
-    lastBtn.addEventListener("click", () => {
-      replayPly = snapshots.length - 1;
-      updateReplay();
-    });
-
-    const flipBtn = el("button", {
-      type: "button",
-      class: "btn btn-sm btn-ghost",
-      text: "Flip board",
-      onClick: () => {
-        activeFlip = !activeFlip;
-        flipped = activeFlip;
-        updateReplay();
-      },
-    });
-
-    const layout = el(
-      "div",
-      { class: "game-layout has-sidebar" },
-      el(
-        "div",
-        { class: "board-shell" },
-        topBarSlot,
-        board.element,
-        bottomBarSlot,
-      ),
-      el(
-        "div",
-        { class: "card stack-sm" },
-        headerNode,
-        el("div", { class: "replay-controls" }, firstBtn, prevBtn, nextBtn, lastBtn),
-        el("div", { class: "row-between" }, counterEl, flipBtn),
-        movesSlot,
-        extraSidebarNode,
-        el("div", { class: "row", style: "margin-top: 0.25rem;" },
-          el("a", { href: "#/", class: "btn btn-sm btn-ghost", text: "Back to home" }),
-        ),
-      ),
-    );
-
-    clear(container);
-    container.appendChild(el("div", { class: "stack" }, msgSlot, layout));
-    updateReplay();
+    shell.movesSlot.appendChild(list);
+    if (activeBtn) {
+      activeBtn.scrollIntoView({ block: "nearest", behavior: "auto" });
+    }
   }
 
-  function renderOnlineActive(game) {
+  function syncUnifiedBoardScreen(game) {
+    const s = ensureShellMounted();
+    const isParticipant = profile && (game.white_id === profile.id || game.black_id === profile.id);
+    const isChallenger = profile?.id === game.challenger_id;
     const myColor = game.white_id === profile?.id ? "w" : game.black_id === profile?.id ? "b" : null;
+
+    const snapshots = buildReplaySnapshots(game.pgn);
+    lastSnapshots = snapshots;
+    const maxPly = snapshots.length - 1;
+    const activePly = getActivePly(snapshots);
+    const activeSnap = snapshots[activePly];
+    const viewingLatest = activePly === maxPly;
+
     const chess = loadChess(game.pgn, game.fen);
     const turn = chess.turn();
-    const isMyTurn = myColor !== null && turn === myColor;
-    const snapshots = buildReplaySnapshots(game.pgn);
-    const lastSnap = snapshots[snapshots.length - 1];
+    const orientation = getOrientation(game);
+    const hasClock = game.mode === "online" && game.time_initial_ms !== null && game.time_initial_ms !== undefined;
 
-    const orientation = flipped
-      ? myColor === "b" ? "w" : "b"
-      : myColor === "b" ? "b" : "w";
+    // Can the user currently drag/tap a piece?
+    let interactive = false;
+    let allowedColor = null;
+    if (game.status === "active" && isParticipant && viewingLatest && !busy) {
+      if (game.mode === "online" && myColor === turn) {
+        interactive = true;
+        allowedColor = myColor;
+      } else if (game.mode === "board" && isChallenger && boardEntryMode === "moves") {
+        interactive = true;
+        allowedColor = "both";
+      }
+    }
 
-    const board = createBoard();
-    board.update({
-      fen: game.fen,
+    // Update the ONE persistent Chessground instance in place (no blink, smooth animation!)
+    s.board.update({
+      fen: activeSnap.fen,
       orientation,
-      interactive: isMyTurn && !busy,
-      allowedColor: myColor,
-      lastMove: lastSnap?.lastMove || null,
-      onMove: ({ from, to, promotion }) => {
-        runAction({
-          action: "move",
-          game_id: game.id,
-          from,
-          to,
-          promotion,
-          expected_fen: game.fen,
-        });
-      },
+      interactive,
+      allowedColor,
+      lastMove: activeSnap.lastMove,
+      onMove: (mv) => sendOptimisticMove(mv),
     });
 
+    // Update player bars only when orientation/turn/clock-presence/names change
     const topId = orientation === "w" ? game.black_id : game.white_id;
     const topColor = orientation === "w" ? "b" : "w";
     const bottomId = orientation === "w" ? game.white_id : game.black_id;
     const bottomColor = orientation === "w" ? "w" : "b";
+    const barKey = `${orientation}|${game.status}|${turn}|${hasClock}|${nameOf(topId)}|${nameOf(bottomId)}`;
+    if (barKey !== lastBarKey) {
+      lastBarKey = barKey;
+      clear(s.topBarSlot);
+      clear(s.bottomBarSlot);
+      const liveTurn = game.status === "active";
+      s.topBarSlot.appendChild(makePlayerBar(topId, topColor, liveTurn && turn === topColor, hasClock));
+      s.bottomBarSlot.appendChild(makePlayerBar(bottomId, bottomColor, liveTurn && turn === bottomColor, hasClock));
+    }
 
-    // Draw / abort negotiation banners
-    const negotiationNodes = [];
-    if (game.draw_offer_by) {
-      if (game.draw_offer_by === profile.id) {
-        negotiationNodes.push(alertBox("Draw offer sent. Waiting for opponent's reply.", "info"));
+    // Header badges
+    const tc = formatTimeControl(game.time_initial_ms, game.time_increment_ms);
+    const headerKey = `${game.mode}|${game.status}|${tc}|${game.result || ""}|${Boolean(game.edited_by_admin)}`;
+    if (headerKey !== lastHeaderKey) {
+      lastHeaderKey = headerKey;
+      clear(s.headerBadges);
+      s.headerBadges.appendChild(el("span", { class: "badge badge-cyan", text: formatMode(game.mode) }));
+      if (tc) s.headerBadges.appendChild(el("span", { class: "badge", text: tc }));
+      if (game.status === "finished") {
+        s.headerBadges.appendChild(el("span", { class: "result-pill", text: shortResult(game.result) }));
+      }
+      if (game.edited_by_admin) {
+        s.headerBadges.appendChild(el("span", { class: "edited-tag", text: "edited by admin" }));
+      }
+    }
+
+    // Status text
+    let statusText = "";
+    let statusHighlight = false;
+    if (game.status === "finished") {
+      const reason = formatEndReason(game.end_reason);
+      const dateStr = formatDateTime(game.finished_at || game.created_at);
+      statusText = [formatResultLabel(game.result), reason, dateStr].filter(Boolean).join(" · ");
+      statusHighlight = true;
+    } else if (game.status === "awaiting_confirmation") {
+      statusText = `Awaiting confirmation: ${formatResultLabel(game.result)}`;
+      statusHighlight = true;
+    } else if (!viewingLatest) {
+      statusText = `Viewing move ${activePly} of ${maxPly} — press End » to return live.`;
+    } else if (game.mode === "online") {
+      if (myColor === turn) {
+        statusHighlight = true;
+        statusText = chess.inCheck()
+          ? "Your turn — check!"
+          : hasClock && !game.turn_started_at
+            ? "Your turn — clock starts after White's first move."
+            : "Your turn — drag or tap to move.";
       } else {
-        negotiationNodes.push(
-          el(
-            "div",
-            { class: "alert alert-warn stack-sm" },
-            el("div", { text: `${nameOf(game.draw_offer_by)} offered a draw.` }),
+        statusText = chess.inCheck() ? "Opponent's turn (in check)." : "Waiting for opponent's move...";
+      }
+    } else {
+      statusText = isChallenger
+        ? `${turn === "w" ? "White" : "Black"} to move (recording on board)`
+        : `${nameOf(game.challenger_id)} is recording this on-board game.`;
+    }
+    s.statusEl.textContent = statusText;
+    s.statusEl.style.color = statusHighlight ? "var(--cyan-bright)" : "var(--text)";
+
+    // Navigation buttons + counter
+    s.firstBtn.disabled = activePly === 0;
+    s.prevBtn.disabled = activePly === 0;
+    s.nextBtn.disabled = activePly === maxPly;
+    s.endBtn.disabled = activePly === maxPly;
+    s.counterEl.textContent = maxPly === 0 ? "Starting position" : `Move ${activePly} / ${maxPly}`;
+
+    // Back link
+    s.backLink.href = isParticipant ? "#/play" : "#/";
+    s.backLink.textContent = isParticipant ? "Back to Play" : "Back to home";
+
+    // Clickable move list
+    updateMovesList(snapshots, activePly);
+
+    // Alerts + Mode-specific controls (rebuild ONLY when relevant state changes)
+    const refTime = Date.parse(game.last_move_at || game.created_at);
+    const elapsedMs = getServerNowMs() - refTime;
+    const isMyTurn = game.mode === "online" && myColor === turn;
+    const canClaimTimeout = game.status === "active" && game.mode === "online" && !isMyTurn && elapsedMs >= ABORT_TIMEOUT_MS;
+    const remainMin = !isMyTurn && !canClaimTimeout && Number.isFinite(refTime)
+      ? Math.max(1, Math.ceil((ABORT_TIMEOUT_MS - elapsedMs) / 60000))
+      : 0;
+
+    const controlsKey = [
+      game.status,
+      game.mode,
+      isParticipant,
+      isChallenger,
+      boardEntryMode,
+      resultOnlyPick,
+      maxPly > 0,
+      game.draw_offer_by || "",
+      game.abort_request_by || "",
+      game.end_reason || "",
+      canClaimTimeout,
+      remainMin,
+      game.result || "",
+    ].join("|");
+
+    if (controlsKey !== lastControlsKey) {
+      lastControlsKey = controlsKey;
+      clear(s.alertSlot);
+      clear(s.modeControlsSlot);
+
+      if (game.status === "finished") {
+        if (maxPly > 0) {
+          s.modeControlsSlot.appendChild(
+            el("div", { class: "row" },
+              el("a", {
+                href: `#/game/${game.id}/review`,
+                class: "btn btn-sm btn-primary",
+                text: "Review game",
+              }),
+            ),
+          );
+        }
+      } else if (game.status === "awaiting_confirmation" && isParticipant) {
+        if (isChallenger) {
+          s.alertSlot.appendChild(
+            alertBox(
+              `Waiting for ${nameOf(game.white_id === profile.id ? game.black_id : game.white_id)} to confirm. This game becomes public after confirmation.`,
+              "info",
+            ),
+          );
+        } else {
+          s.alertSlot.appendChild(
+            alertBox(
+              `${nameOf(game.challenger_id)} submitted this result. Confirm if it is correct, or reject so they can fix or discard it.`,
+              "warn",
+            ),
+          );
+          s.modeControlsSlot.appendChild(
             el(
               "div",
               { class: "row" },
               el("button", {
                 type: "button",
                 class: "btn btn-sm btn-primary",
-                text: "Accept draw",
-                onClick: () => runAction({ action: "respond_draw", game_id: game.id, accept: true }),
+                text: "Confirm result",
+                onClick: () => runAction({ action: "confirm_result", game_id: game.id, accept: true }),
               }),
               el("button", {
                 type: "button",
-                class: "btn btn-sm btn-ghost",
-                text: "Decline",
-                onClick: () => runAction({ action: "respond_draw", game_id: game.id, accept: false }),
+                class: "btn btn-sm btn-danger",
+                text: "Reject",
+                onClick: async () => {
+                  const ok = await confirmDialog({
+                    title: "Reject this result?",
+                    message: "The game returns to your opponent so they can correct and resend, or discard it.",
+                    confirmLabel: "Reject",
+                    danger: true,
+                  });
+                  if (!ok) return;
+                  runAction({ action: "confirm_result", game_id: game.id, accept: false });
+                },
               }),
             ),
-          ),
-        );
-      }
-    }
+          );
+        }
+      } else if (game.status === "active" && game.mode === "online" && isParticipant) {
+        if (game.draw_offer_by) {
+          if (game.draw_offer_by === profile.id) {
+            s.alertSlot.appendChild(alertBox("Draw offer sent. Waiting for opponent's reply.", "info"));
+          } else {
+            s.alertSlot.appendChild(
+              el(
+                "div",
+                { class: "alert alert-warn stack-sm" },
+                el("div", { text: `${nameOf(game.draw_offer_by)} offered a draw.` }),
+                el(
+                  "div",
+                  { class: "row" },
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-sm btn-primary",
+                    text: "Accept draw",
+                    onClick: () => runAction({ action: "respond_draw", game_id: game.id, accept: true }),
+                  }),
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-sm btn-ghost",
+                    text: "Decline",
+                    onClick: () => runAction({ action: "respond_draw", game_id: game.id, accept: false }),
+                  }),
+                ),
+              ),
+            );
+          }
+        }
+        if (game.abort_request_by) {
+          if (game.abort_request_by === profile.id) {
+            s.alertSlot.appendChild(alertBox("Abort request sent. Waiting for opponent's reply.", "info"));
+          } else {
+            s.alertSlot.appendChild(
+              el(
+                "div",
+                { class: "alert alert-warn stack-sm" },
+                el("div", { text: `${nameOf(game.abort_request_by)} asked to abort this game.` }),
+                el(
+                  "div",
+                  { class: "row" },
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-sm btn-danger",
+                    text: "Accept abort",
+                    onClick: () => runAction({ action: "respond_abort", game_id: game.id, accept: true }),
+                  }),
+                  el("button", {
+                    type: "button",
+                    class: "btn btn-sm btn-ghost",
+                    text: "Keep playing",
+                    onClick: () => runAction({ action: "respond_abort", game_id: game.id, accept: false }),
+                  }),
+                ),
+              ),
+            );
+          }
+        }
 
-    if (game.abort_request_by) {
-      if (game.abort_request_by === profile.id) {
-        negotiationNodes.push(alertBox("Abort request sent. Waiting for opponent's reply.", "info"));
-      } else {
-        negotiationNodes.push(
+        s.modeControlsSlot.appendChild(
           el(
             "div",
-            { class: "alert alert-warn stack-sm" },
-            el("div", { text: `${nameOf(game.abort_request_by)} asked to abort this game.` }),
+            { class: "row" },
+            el("button", {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: Boolean(game.draw_offer_by),
+              text: "Offer draw",
+              onClick: () => runAction({ action: "offer_draw", game_id: game.id }, "Draw offer sent."),
+            }),
+            el("button", {
+              type: "button",
+              class: "btn btn-sm btn-ghost",
+              disabled: Boolean(game.abort_request_by),
+              text: "Request abort",
+              onClick: () => runAction({ action: "request_abort", game_id: game.id }, "Abort request sent."),
+            }),
+            el("button", {
+              type: "button",
+              class: "btn btn-sm btn-danger",
+              text: "Resign",
+              onClick: async () => {
+                const ok = await confirmDialog({
+                  title: "Resign this game?",
+                  message: "Your opponent will win and this result will be counted.",
+                  confirmLabel: "Resign",
+                  danger: true,
+                });
+                if (!ok) return;
+                runAction({ action: "resign", game_id: game.id });
+              },
+            }),
+          ),
+        );
+
+        if (canClaimTimeout) {
+          s.modeControlsSlot.appendChild(
+            el("button", {
+              type: "button",
+              class: "btn btn-sm btn-danger",
+              text: "Abort (opponent inactive 24h)",
+              onClick: async () => {
+                const ok = await confirmDialog({
+                  title: "Abort inactive game?",
+                  message: "No move has been made for over 24 hours. Aborted games do not count.",
+                  confirmLabel: "Abort game",
+                  danger: true,
+                });
+                if (!ok) return;
+                runAction({ action: "claim_abort", game_id: game.id });
+              },
+            }),
+          );
+        } else if (remainMin > 0) {
+          const hrs = Math.floor(remainMin / 60);
+          const mins = remainMin % 60;
+          s.modeControlsSlot.appendChild(
+            el("p", {
+              class: "small dim",
+              style: "margin: 0;",
+              text: `If opponent doesn't return, you can abort in ${hrs}h ${mins}m.`,
+            }),
+          );
+        }
+      } else if (game.status === "active" && game.mode === "board" && isChallenger) {
+        if (game.end_reason === "rejected_by_opponent") {
+          s.alertSlot.appendChild(
+            alertBox(
+              "Your opponent rejected the previous result. Please correct and resend, or discard this game.",
+              "warn",
+            ),
+          );
+        }
+
+        const recordTab = el("button", {
+          type: "button",
+          class: boardEntryMode === "moves" ? "active" : "",
+          text: "Record moves",
+          onClick: () => {
+            boardEntryMode = "moves";
+            syncView();
+          },
+        });
+        const resultTab = el("button", {
+          type: "button",
+          class: boardEntryMode === "result" ? "active" : "",
+          text: "Save result",
+          onClick: () => {
+            boardEntryMode = "result";
+            syncView();
+          },
+        });
+        s.modeControlsSlot.appendChild(el("div", { class: "segmented" }, recordTab, resultTab));
+
+        const discardBtn = el("button", {
+          type: "button",
+          class: "btn btn-sm btn-danger",
+          text: "Discard",
+          onClick: async () => {
+            const ok = await confirmDialog({
+              title: "Discard this on-board game?",
+              message: "The game will be aborted and will not count in standings.",
+              confirmLabel: "Discard",
+              danger: true,
+            });
+            if (!ok) return;
+            runAction({ action: "discard_game", game_id: game.id });
+          },
+        });
+
+        if (boardEntryMode === "moves") {
+          s.modeControlsSlot.appendChild(
             el(
               "div",
               { class: "row" },
               el("button", {
                 type: "button",
-                class: "btn btn-sm btn-danger",
-                text: "Accept abort",
-                onClick: () => runAction({ action: "respond_abort", game_id: game.id, accept: true }),
+                class: "btn btn-sm",
+                disabled: maxPly === 0,
+                text: "Undo",
+                onClick: () => runAction({ action: "undo", game_id: game.id, expected_fen: game.fen }),
               }),
               el("button", {
                 type: "button",
-                class: "btn btn-sm btn-ghost",
-                text: "Keep playing",
-                onClick: () => runAction({ action: "respond_abort", game_id: game.id, accept: false }),
+                class: "btn btn-sm",
+                text: "Draw",
+                onClick: async () => {
+                  const ok = await confirmDialog({
+                    title: "Submit draw?",
+                    message: "Your opponent must confirm before this draw is public.",
+                    confirmLabel: "Submit draw",
+                  });
+                  if (!ok) return;
+                  runAction({ action: "submit_board_result", game_id: game.id, result: "1/2-1/2", result_only: false });
+                },
               }),
+              el("button", {
+                type: "button",
+                class: "btn btn-sm btn-danger",
+                text: "White resigns",
+                onClick: async () => {
+                  const ok = await confirmDialog({
+                    title: "White resigns?",
+                    message: `${nameOf(game.black_id)} wins (0-1). Your opponent will confirm.`,
+                    confirmLabel: "Send result",
+                    danger: true,
+                  });
+                  if (!ok) return;
+                  runAction({ action: "resign", game_id: game.id, side: "white" });
+                },
+              }),
+              el("button", {
+                type: "button",
+                class: "btn btn-sm btn-danger",
+                text: "Black resigns",
+                onClick: async () => {
+                  const ok = await confirmDialog({
+                    title: "Black resigns?",
+                    message: `${nameOf(game.white_id)} wins (1-0). Your opponent will confirm.`,
+                    confirmLabel: "Send result",
+                    danger: true,
+                  });
+                  if (!ok) return;
+                  runAction({ action: "resign", game_id: game.id, side: "black" });
+                },
+              }),
+              discardBtn,
             ),
-          ),
-        );
+          );
+        } else {
+          const opts = [
+            { value: "1-0", label: `White wins (${nameOf(game.white_id)})` },
+            { value: "0-1", label: `Black wins (${nameOf(game.black_id)})` },
+            { value: "1/2-1/2", label: "Draw (½-½)" },
+          ];
+          s.modeControlsSlot.appendChild(
+            el(
+              "div",
+              { class: "stack-sm" },
+              el("p", {
+                class: "small muted",
+                style: "margin: 0;",
+                text: "Save just the result (no moves). Your opponent must confirm.",
+              }),
+              ...opts.map((opt) =>
+                el("button", {
+                  type: "button",
+                  class: resultOnlyPick === opt.value ? "btn btn-sm btn-primary" : "btn btn-sm",
+                  text: opt.label,
+                  onClick: () => {
+                    resultOnlyPick = opt.value;
+                    syncView();
+                  },
+                }),
+              ),
+              el(
+                "div",
+                { class: "row" },
+                el("button", {
+                  type: "button",
+                  class: "btn btn-sm btn-primary",
+                  text: "Send result",
+                  onClick: () =>
+                    runAction({
+                      action: "submit_board_result",
+                      game_id: game.id,
+                      result: resultOnlyPick,
+                      result_only: true,
+                    }),
+                }),
+                discardBtn,
+              ),
+            ),
+          );
+        }
       }
     }
 
-    // 24h timeout abort eligibility
-    const refTime = Date.parse(game.last_move_at || game.created_at);
-    const elapsedMs = Date.now() - refTime;
-    const canClaimTimeout = !isMyTurn && elapsedMs >= ABORT_TIMEOUT_MS;
-
-    let timeoutHint = null;
-    if (!isMyTurn && !canClaimTimeout && Number.isFinite(refTime)) {
-      const remainingMs = ABORT_TIMEOUT_MS - elapsedMs;
-      const hrs = Math.floor(remainingMs / (60 * 60 * 1000));
-      const mins = Math.max(1, Math.ceil((remainingMs % (60 * 60 * 1000)) / (60 * 1000)));
-      timeoutHint = el("p", {
-        class: "small dim",
-        style: "margin: 0;",
-        text: `If opponent doesn't return, you can abort in ${hrs}h ${mins}m.`,
-      });
-    }
-
-    const actionButtons = el(
-      "div",
-      { class: "row" },
-      el("button", {
-        type: "button",
-        class: "btn btn-sm",
-        disabled: Boolean(game.draw_offer_by),
-        text: "Offer draw",
-        onClick: () => runAction({ action: "offer_draw", game_id: game.id }, "Draw offer sent."),
-      }),
-      el("button", {
-        type: "button",
-        class: "btn btn-sm btn-ghost",
-        disabled: Boolean(game.abort_request_by),
-        text: "Request abort",
-        onClick: () => runAction({ action: "request_abort", game_id: game.id }, "Abort request sent."),
-      }),
-      el("button", {
-        type: "button",
-        class: "btn btn-sm btn-danger",
-        text: "Resign",
-        onClick: async () => {
-          const ok = await confirmDialog({
-            title: "Resign this game?",
-            message: "Your opponent will win and this result will be counted.",
-            confirmLabel: "Resign",
-            danger: true,
-          });
-          if (!ok) return;
-          runAction({ action: "resign", game_id: game.id });
-        },
-      }),
-    );
-
-    const claimTimeoutBtn = canClaimTimeout
-      ? el("button", {
-        type: "button",
-        class: "btn btn-sm btn-danger",
-        text: "Abort (opponent inactive 24h)",
-        onClick: async () => {
-          const ok = await confirmDialog({
-            title: "Abort inactive game?",
-            message: "No move has been made for over 24 hours. Aborted games do not count.",
-            confirmLabel: "Abort game",
-            danger: true,
-          });
-          if (!ok) return;
-          runAction({ action: "claim_abort", game_id: game.id });
-        },
-      })
-      : null;
-
-    const statusLine = isMyTurn
-      ? chess.inCheck()
-        ? "Your turn — you are in check!"
-        : "Your turn — tap a piece to move."
-      : chess.inCheck()
-        ? "Opponent's turn (in check)."
-        : "Waiting for opponent's move...";
-
-    const layout = el(
-      "div",
-      { class: "game-layout has-sidebar" },
-      el(
-        "div",
-        { class: "board-shell" },
-        playerBar(topId, topColor, turn === topColor),
-        board.element,
-        playerBar(bottomId, bottomColor, turn === bottomColor),
-      ),
-      el(
-        "div",
-        { class: "card stack-sm" },
-        el(
-          "div",
-          { class: "row-between" },
-          el("span", { class: "badge badge-cyan", text: "Online game" }),
-          el("button", {
-            type: "button",
-            class: "btn btn-sm btn-ghost",
-            text: "Flip board",
-            onClick: () => {
-              flipped = !flipped;
-              renderCurrent();
-            },
-          }),
-        ),
-        el("div", {
-          style: isMyTurn ? "font-weight: 700; color: var(--cyan-bright);" : "font-weight: 600;",
-          text: statusLine,
-        }),
-        ...negotiationNodes,
-        actionButtons,
-        claimTimeoutBtn,
-        timeoutHint,
-        el("div", { class: "divider" }),
-        el("h3", { text: "Moves" }),
-        buildMovesPanel(snapshots, snapshots.length - 1, null),
-        el("div", { class: "row", style: "margin-top: 0.25rem;" },
-          el("a", { href: "#/play", class: "btn btn-sm btn-ghost", text: "Back to Play" }),
-        ),
-      ),
-    );
-
-    clear(container);
-    container.appendChild(el("div", { class: "stack" }, msgSlot, layout));
+    if (hasClock) tickClocks();
   }
 
-  function renderBoardActive(game) {
+  function renderResultOnly(game) {
+    disposeShell();
+    nonBoardKind = "result_only";
+    const isParticipant = profile && (game.white_id === profile.id || game.black_id === profile.id);
     const isChallenger = profile?.id === game.challenger_id;
-    const chess = loadChess(game.pgn, game.fen);
-    const turn = chess.turn();
-    const snapshots = buildReplaySnapshots(game.pgn);
-    const lastSnap = snapshots[snapshots.length - 1];
-    const hasMoves = snapshots.length > 1;
-
-    if (!isChallenger) {
-      // Opponent just sees live read-only board while challenger records
-      const header = el(
-        "div",
-        { class: "stack-sm" },
-        el("span", { class: "badge badge-cyan", text: "On-board game" }),
-        el("p", {
-          class: "muted small",
-          style: "margin: 0;",
-          text: `${nameOf(game.challenger_id)} is recording this game on their phone. Once finished, you will confirm the result here.`,
-        }),
-      );
-      const board = createBoard();
-      board.update({
-        fen: game.fen,
-        orientation: flipped ? "b" : "w",
-        interactive: false,
-        lastMove: lastSnap?.lastMove || null,
-      });
-
-      clear(container);
-      container.appendChild(
-        el(
-          "div",
-          { class: "stack" },
-          msgSlot,
-          el(
-            "div",
-            { class: "game-layout has-sidebar" },
-            el(
-              "div",
-              { class: "board-shell" },
-              playerBar(flipped ? game.white_id : game.black_id, flipped ? "w" : "b", turn === (flipped ? "w" : "b")),
-              board.element,
-              playerBar(flipped ? game.black_id : game.white_id, flipped ? "b" : "w", turn === (flipped ? "b" : "w")),
-            ),
-            el(
-              "div",
-              { class: "card stack-sm" },
-              header,
-              buildMovesPanel(snapshots, snapshots.length - 1, null),
-              el("a", { href: "#/play", class: "btn btn-sm btn-ghost", text: "Back to Play" }),
-            ),
-          ),
-        ),
-      );
-      return;
-    }
-
-    // Challenger view
-    const rejectedBanner =
-      game.end_reason === "rejected_by_opponent"
-        ? alertBox(
-          "Your opponent rejected the previous result. Please correct and resend, or discard this game.",
-          "warn",
-        )
-        : null;
-
-    const recordTab = el("button", {
-      type: "button",
-      class: boardEntryMode === "moves" ? "active" : "",
-      text: "Record moves",
-      onClick: () => {
-        boardEntryMode = "moves";
-        renderCurrent();
-      },
-    });
-    const resultTab = el("button", {
-      type: "button",
-      class: boardEntryMode === "result" ? "active" : "",
-      text: "Just save the result",
-      onClick: () => {
-        boardEntryMode = "result";
-        renderCurrent();
-      },
-    });
-
-    const discardBtn = el("button", {
-      type: "button",
-      class: "btn btn-sm btn-danger",
-      text: "Discard game",
-      onClick: async () => {
-        const ok = await confirmDialog({
-          title: "Discard this on-board game?",
-          message: "The game will be aborted and will not count in standings.",
-          confirmLabel: "Discard",
-          danger: true,
-        });
-        if (!ok) return;
-        runAction({ action: "discard_game", game_id: game.id });
-      },
-    });
-
-    if (boardEntryMode === "result") {
-      const options = [
-        { value: "1-0", label: `White wins (${nameOf(game.white_id)})` },
-        { value: "0-1", label: `Black wins (${nameOf(game.black_id)})` },
-        { value: "1/2-1/2", label: "Draw (½-½)" },
-      ];
-
-      const submitBtn = el("button", {
-        type: "button",
-        class: "btn btn-primary btn-block",
-        text: "Send result for confirmation",
-        onClick: () =>
-          runAction({
-            action: "submit_board_result",
-            game_id: game.id,
-            result: resultOnlyPick,
-            result_only: true,
-          }),
-      });
-
-      const card = el(
-        "div",
-        { class: "card stack" },
-        el("div", { class: "row-between" }, el("h1", { text: "On-board game" }), el("span", { class: "badge badge-cyan", text: "Recording" })),
-        rejectedBanner,
-        el("div", { class: "segmented" }, recordTab, resultTab),
-        el("p", {
-          class: "small muted",
-          style: "margin: 0;",
-          text: "Choose the result (no moves will be saved). Your opponent must confirm before it becomes public.",
-        }),
-        el(
-          "div",
-          { class: "stack-sm" },
-          ...options.map((opt) =>
-            el(
-              "button",
-              {
-                type: "button",
-                class: resultOnlyPick === opt.value ? "btn btn-primary" : "btn",
-                text: opt.label,
-                onClick: () => {
-                  resultOnlyPick = opt.value;
-                  renderCurrent();
-                },
-              },
-            ),
-          ),
-        ),
-        submitBtn,
-        el("div", { class: "row-between" },
-          el("a", { href: "#/play", class: "btn btn-sm btn-ghost", text: "Back to Play" }),
-          discardBtn,
-        ),
-      );
-
-      clear(container);
-      container.appendChild(el("div", { class: "stack" }, msgSlot, card));
-      return;
-    }
-
-    // Record moves mode
-    const orientation = flipped ? "b" : "w";
-    const board = createBoard();
-    board.update({
-      fen: game.fen,
-      orientation,
-      interactive: !busy,
-      allowedColor: "both",
-      lastMove: lastSnap?.lastMove || null,
-      onMove: ({ from, to, promotion }) => {
-        runAction({
-          action: "move",
-          game_id: game.id,
-          from,
-          to,
-          promotion,
-          expected_fen: game.fen,
-        });
-      },
-    });
-
-    const layout = el(
-      "div",
-      { class: "game-layout has-sidebar" },
-      el(
-        "div",
-        { class: "board-shell" },
-        playerBar(orientation === "w" ? game.black_id : game.white_id, orientation === "w" ? "b" : "w", turn === (orientation === "w" ? "b" : "w")),
-        board.element,
-        playerBar(orientation === "w" ? game.white_id : game.black_id, orientation === "w" ? "w" : "b", turn === (orientation === "w" ? "w" : "b")),
-      ),
-      el(
-        "div",
-        { class: "card stack-sm" },
-        el(
-          "div",
-          { class: "row-between" },
-          el("span", { class: "badge badge-cyan", text: "On-board recorder" }),
-          el("button", {
-            type: "button",
-            class: "btn btn-sm btn-ghost",
-            text: "Flip board",
-            onClick: () => {
-              flipped = !flipped;
-              renderCurrent();
-            },
-          }),
-        ),
-        rejectedBanner,
-        el("div", { class: "segmented" }, recordTab, resultTab),
-        el("div", {
-          style: "font-weight: 600;",
-          text: `${turn === "w" ? "White" : "Black"} to move`,
-        }),
-        el(
-          "div",
-          { class: "row" },
-          el("button", {
-            type: "button",
-            class: "btn btn-sm",
-            disabled: !hasMoves,
-            text: "Undo",
-            onClick: () =>
-              runAction({
-                action: "undo",
-                game_id: game.id,
-                expected_fen: game.fen,
-              }),
-          }),
-          el("button", {
-            type: "button",
-            class: "btn btn-sm",
-            text: "Draw",
-            onClick: async () => {
-              const ok = await confirmDialog({
-                title: "Submit draw?",
-                message: "Your opponent must confirm before this draw is public.",
-                confirmLabel: "Submit draw",
-              });
-              if (!ok) return;
-              runAction({ action: "submit_board_result", game_id: game.id, result: "1/2-1/2", result_only: false });
-            },
-          }),
-          el("button", {
-            type: "button",
-            class: "btn btn-sm btn-danger",
-            text: "White resigns",
-            onClick: async () => {
-              const ok = await confirmDialog({
-                title: "White resigns?",
-                message: `${nameOf(game.black_id)} wins (0-1). Your opponent will confirm.`,
-                confirmLabel: "Send result",
-                danger: true,
-              });
-              if (!ok) return;
-              runAction({ action: "resign", game_id: game.id, side: "white" });
-            },
-          }),
-          el("button", {
-            type: "button",
-            class: "btn btn-sm btn-danger",
-            text: "Black resigns",
-            onClick: async () => {
-              const ok = await confirmDialog({
-                title: "Black resigns?",
-                message: `${nameOf(game.white_id)} wins (1-0). Your opponent will confirm.`,
-                confirmLabel: "Send result",
-                danger: true,
-              });
-              if (!ok) return;
-              runAction({ action: "resign", game_id: game.id, side: "black" });
-            },
-          }),
-        ),
-        el("div", { class: "divider" }),
-        el("h3", { text: "Moves" }),
-        buildMovesPanel(snapshots, snapshots.length - 1, null),
-        el("div", { class: "row-between", style: "margin-top: 0.25rem;" },
-          el("a", { href: "#/play", class: "btn btn-sm btn-ghost", text: "Back to Play" }),
-          discardBtn,
-        ),
-      ),
-    );
-
-    clear(container);
-    container.appendChild(el("div", { class: "stack" }, msgSlot, layout));
-  }
-
-  function renderAwaitingConfirmation(game) {
-    const isChallenger = profile?.id === game.challenger_id;
+    const tc = formatTimeControl(game.time_initial_ms, game.time_increment_ms);
     const reason = formatEndReason(game.end_reason);
-    const header = el(
-      "div",
-      { class: "stack-sm" },
-      el("span", { class: "badge badge-cyan", text: "Awaiting confirmation" }),
-      el("h2", { text: formatResultLabel(game.result) }),
-      reason ? el("div", { class: "small muted", text: reason }) : null,
-    );
+    const dateStr = formatDateTime(game.finished_at || game.created_at);
 
-    const extra = isChallenger
-      ? alertBox(
-        `Waiting for ${nameOf(game.white_id === profile.id ? game.black_id : game.white_id)} to confirm this result. It will become public only after confirmation.`,
-        "info",
-      )
-      : el(
-        "div",
-        { class: "stack-sm" },
-        el("p", {
-          class: "small muted",
-          style: "margin: 0;",
-          text: `${nameOf(game.challenger_id)} submitted this result. Confirm if it is correct, or reject so they can fix or discard it.`,
-        }),
-        el(
+    const extra = game.status === "awaiting_confirmation" && isParticipant
+      ? isChallenger
+        ? alertBox(`Waiting for ${nameOf(game.white_id === profile.id ? game.black_id : game.white_id)} to confirm this result.`, "info")
+        : el(
           "div",
           { class: "row" },
           el("button", {
@@ -841,126 +1130,139 @@ export function renderGame(container, gameId, { profile }) {
             type: "button",
             class: "btn btn-danger",
             text: "Reject",
-            onClick: async () => {
-              const ok = await confirmDialog({
-                title: "Reject this result?",
-                message: "The game will return to your opponent so they can correct and resend, or discard it.",
-                confirmLabel: "Reject",
-                danger: true,
-              });
-              if (!ok) return;
-              runAction({ action: "confirm_result", game_id: game.id, accept: false });
-            },
+            onClick: () => runAction({ action: "confirm_result", game_id: game.id, accept: false }),
           }),
-        ),
-      );
+        )
+      : null;
 
-    renderFinishedOrReplay(game, header, extra);
+    clear(container);
+    container.appendChild(
+      el(
+        "div",
+        { class: "stack" },
+        msgSlot,
+        el(
+          "div",
+          { class: "card stack" },
+          el(
+            "div",
+            { class: "row-between" },
+            el(
+              "div",
+              { class: "row" },
+              el("span", { class: "badge badge-cyan", text: formatMode(game.mode) }),
+              tc ? el("span", { class: "badge", text: tc }) : null,
+              game.edited_by_admin ? el("span", { class: "edited-tag", text: "edited by admin" }) : null,
+            ),
+            el("span", { class: "result-pill", text: shortResult(game.result) }),
+          ),
+          el(
+            "div",
+            { class: "result-only-box stack-sm" },
+            el("div", { class: "result-only-score", text: shortResult(game.result) }),
+            el("div", { style: "font-weight: 600;", text: formatResultLabel(game.result) }),
+            el(
+              "div",
+              { class: "small muted" },
+              el("a", { href: `#/player/${game.white_id}`, text: nameOf(game.white_id) }),
+              " (White) vs ",
+              el("a", { href: `#/player/${game.black_id}`, text: nameOf(game.black_id) }),
+              " (Black)",
+            ),
+            el("div", { class: "small dim", text: [reason || "Result only (no moves)", dateStr].filter(Boolean).join(" · ") }),
+          ),
+          extra,
+          buildExportBar(() => null),
+          el("div", { class: "row" }, el("a", { href: isParticipant ? "#/play" : "#/", class: "btn btn-ghost", text: isParticipant ? "Back to Play" : "Back to home" })),
+        ),
+      ),
+    );
   }
 
   function renderInvited(game) {
+    disposeShell();
+    nonBoardKind = "invited";
     const isChallenger = profile?.id === game.challenger_id;
     const otherId = game.white_id === profile?.id ? game.black_id : game.white_id;
-
-    const card = el(
-      "div",
-      { class: "card stack" },
-      el("div", { class: "row-between" }, el("h1", { text: "Challenge" }), el("span", { class: "badge", text: "Pending" })),
-      el("p", {
-        style: "margin: 0;",
-        text: isChallenger
-          ? `You challenged ${nameOf(otherId)} (${formatMode(game.mode)}).`
-          : `${nameOf(game.challenger_id)} challenged you (${formatMode(game.mode)}).`,
-      }),
-      el("p", {
-        class: "small dim",
-        style: "margin: 0;",
-        text: "Colors will be assigned randomly when accepted.",
-      }),
-      isChallenger
-        ? el(
-          "div",
-          { class: "row" },
-          el("button", {
-            type: "button",
-            class: "btn btn-danger",
-            text: "Cancel challenge",
-            onClick: () => runAction({ action: "cancel", game_id: game.id }),
-          }),
-          el("a", { href: "#/play", class: "btn btn-ghost", text: "Back to Play" }),
-        )
-        : el(
-          "div",
-          { class: "row" },
-          el("button", {
-            type: "button",
-            class: "btn btn-primary",
-            text: "Accept",
-            onClick: () => runAction({ action: "accept", game_id: game.id }),
-          }),
-          el("button", {
-            type: "button",
-            class: "btn btn-ghost",
-            text: "Decline",
-            onClick: () => runAction({ action: "decline", game_id: game.id }),
-          }),
-        ),
-    );
+    const tc = formatTimeControl(game.time_initial_ms, game.time_increment_ms);
 
     clear(container);
-    container.appendChild(el("div", { class: "stack" }, msgSlot, card));
+    container.appendChild(
+      el(
+        "div",
+        { class: "stack" },
+        msgSlot,
+        el(
+          "div",
+          { class: "card stack" },
+          el("div", { class: "row-between" }, el("h1", { text: "Challenge" }), el("span", { class: "badge", text: "Pending" })),
+          el("p", {
+            style: "margin: 0;",
+            text: isChallenger
+              ? `You challenged ${nameOf(otherId)} (${formatMode(game.mode)}${tc ? `, ${tc}` : game.mode === "online" ? ", no timer" : ""}).`
+              : `${nameOf(game.challenger_id)} challenged you (${formatMode(game.mode)}${tc ? `, ${tc}` : game.mode === "online" ? ", no timer" : ""}).`,
+          }),
+          el("p", { class: "small dim", style: "margin: 0;", text: "Colors will be assigned randomly when accepted." }),
+          isChallenger
+            ? el(
+              "div",
+              { class: "row" },
+              el("button", { type: "button", class: "btn btn-danger", text: "Cancel challenge", onClick: () => runAction({ action: "cancel", game_id: game.id }) }),
+              el("a", { href: "#/play", class: "btn btn-ghost", text: "Back to Play" }),
+            )
+            : el(
+              "div",
+              { class: "row" },
+              el("button", { type: "button", class: "btn btn-primary", text: "Accept", onClick: () => runAction({ action: "accept", game_id: game.id }) }),
+              el("button", { type: "button", class: "btn btn-ghost", text: "Decline", onClick: () => runAction({ action: "decline", game_id: game.id }) }),
+            ),
+        ),
+      ),
+    );
   }
 
   function renderClosed(game) {
+    disposeShell();
+    nonBoardKind = "closed";
     const labelMap = {
       declined: "Challenge declined",
       cancelled: "Game cancelled",
       aborted: "Game aborted",
     };
     const reason = formatEndReason(game.end_reason);
-    const card = el(
-      "div",
-      { class: "card stack-sm" },
-      el("h1", { text: labelMap[game.status] || game.status }),
-      reason ? el("p", { class: "muted", style: "margin: 0;", text: reason }) : null,
-      el("p", {
-        class: "small dim",
-        style: "margin: 0;",
-        text: "This game does not count in standings.",
-      }),
-      el("div", { class: "row", style: "margin-top: 0.4rem;" },
-        el("a", { href: profile ? "#/play" : "#/", class: "btn btn-ghost", text: profile ? "Back to Play" : "Back to home" }),
+    clear(container);
+    container.appendChild(
+      el(
+        "div",
+        { class: "stack" },
+        msgSlot,
+        el(
+          "div",
+          { class: "card stack-sm" },
+          el("h1", { text: labelMap[game.status] || game.status }),
+          reason ? el("p", { class: "muted", style: "margin: 0;", text: reason }) : null,
+          el("p", { class: "small dim", style: "margin: 0;", text: "This game does not count in standings." }),
+          el("div", { class: "row", style: "margin-top: 0.4rem;" },
+            el("a", { href: profile ? "#/play" : "#/", class: "btn btn-ghost", text: profile ? "Back to Play" : "Back to home" }),
+          ),
+        ),
       ),
     );
-
-    clear(container);
-    container.appendChild(el("div", { class: "stack" }, msgSlot, card));
   }
 
-  function renderCurrent() {
+  function syncView() {
     if (disposed || !currentGame) return;
     const game = currentGame;
     const isParticipant = profile && (game.white_id === profile.id || game.black_id === profile.id);
+    const hasMoves = Boolean(game.pgn && game.pgn.trim());
 
-    if (game.status === "finished") {
-      const reason = formatEndReason(game.end_reason);
-      const dateStr = formatDateTime(game.finished_at || game.created_at);
-      const header = el(
-        "div",
-        { class: "stack-sm" },
-        el(
-          "div",
-          { class: "row-between" },
-          el("span", { class: "badge badge-cyan", text: formatMode(game.mode) }),
-          el("span", { class: "result-pill", text: shortResult(game.result) }),
-        ),
-        el("div", { style: "font-weight: 700;", text: formatResultLabel(game.result) }),
-        el("div", {
-          class: "small dim",
-          text: [reason, dateStr].filter(Boolean).join(" · "),
-        }),
-      );
-      renderFinishedOrReplay(game, header);
+    if ((game.status === "finished" || (game.status === "awaiting_confirmation" && isParticipant)) && (!hasMoves || game.end_reason === "result_only")) {
+      renderResultOnly(game);
+      return;
+    }
+
+    if (game.status === "finished" || (isParticipant && (game.status === "active" || game.status === "awaiting_confirmation"))) {
+      syncUnifiedBoardScreen(game);
       return;
     }
 
@@ -969,22 +1271,13 @@ export function renderGame(container, gameId, { profile }) {
       return;
     }
 
-    if (game.status === "active" && isParticipant) {
-      if (game.mode === "online") renderOnlineActive(game);
-      else renderBoardActive(game);
-      return;
-    }
-
-    if (game.status === "awaiting_confirmation" && isParticipant) {
-      renderAwaitingConfirmation(game);
-      return;
-    }
-
     if (["declined", "cancelled", "aborted"].includes(game.status)) {
       renderClosed(game);
       return;
     }
 
+    disposeShell();
+    nonBoardKind = "error";
     clear(container);
     container.appendChild(
       el(
@@ -996,8 +1289,8 @@ export function renderGame(container, gameId, { profile }) {
     );
   }
 
-  async function loadAndRender(showSpinner = true) {
-    if (showSpinner) {
+  async function loadAndSync(showSpinner = true) {
+    if (showSpinner && !shell) {
       clear(container);
       container.appendChild(loadingState("Loading game..."));
     }
@@ -1005,6 +1298,7 @@ export function renderGame(container, gameId, { profile }) {
       const game = await fetchGameById(idNum);
       if (disposed) return;
       if (!game) {
+        disposeShell();
         clear(container);
         container.appendChild(
           el(
@@ -1017,25 +1311,53 @@ export function renderGame(container, gameId, { profile }) {
         return;
       }
 
-      currentGame = game;
-      profiles = await fetchProfilesByIds([game.white_id, game.black_id, game.challenger_id]);
+      applyIncomingGame(game, { fromRealtime: false });
+      const needNames = [game.white_id, game.black_id, game.challenger_id].some((pid) => pid && !profiles.has(pid));
+      if (needNames || profiles.size === 0) {
+        profiles = await fetchProfilesByIds([game.white_id, game.black_id, game.challenger_id]);
+      }
       if (disposed) return;
-      renderCurrent();
+      syncView();
+
+      if (game.status === "active" && game.mode === "online" && game.time_initial_ms !== null && game.turn_started_at) {
+        const c = computeDisplayedClocks(game);
+        if (c && ((c.runningColor === "w" && c.whiteMs <= 0) || (c.runningColor === "b" && c.blackMs <= 0))) {
+          triggerTimeoutCheck();
+        }
+      }
     } catch (err) {
       if (disposed) return;
-      clear(container);
-      container.appendChild(
-        el(
-          "div",
-          { class: "stack" },
-          alertBox(err.message || "Could not load game.", "error"),
-          el("a", { href: "#/", class: "btn btn-ghost", text: "Back to home" }),
-        ),
-      );
+      if (!shell) {
+        clear(container);
+        container.appendChild(
+          el(
+            "div",
+            { class: "stack" },
+            alertBox(err.message || "Could not load game.", "error"),
+            el("a", { href: "#/", class: "btn btn-ghost", text: "Back to home" }),
+          ),
+        );
+      } else {
+        setMsg(err.message || "Could not refresh game.", "error");
+      }
     }
   }
 
-  loadAndRender(true);
+  function onKeyDown(e) {
+    if (nonBoardKind !== null || !shell) return;
+    const tag = e.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      stepPly(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      stepPly(1);
+    }
+  }
+
+  document.addEventListener("keydown", onKeyDown);
+  loadAndSync(true);
 
   const sb = getSupabase();
   if (sb) {
@@ -1046,7 +1368,8 @@ export function renderGame(container, gameId, { profile }) {
         { event: "UPDATE", schema: "public", table: "games", filter: `id=eq.${idNum}` },
         async (payload) => {
           if (disposed || !payload?.new) return;
-          currentGame = payload.new;
+          const applied = applyIncomingGame(payload.new, { fromRealtime: true });
+          if (!applied) return;
           const needNames = [currentGame.white_id, currentGame.black_id, currentGame.challenger_id].some(
             (pid) => pid && !profiles.has(pid),
           );
@@ -1057,36 +1380,43 @@ export function renderGame(container, gameId, { profile }) {
               currentGame.challenger_id,
             ]);
           }
-          renderCurrent();
+          syncView();
         },
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          if (hasConnectedOnce) loadAndSync(false);
+          hasConnectedOnce = true;
+        }
+      });
   }
 
-  // Periodically refresh timeout countdown on active online games (only when waiting for opponent)
-  timer = window.setInterval(() => {
-    if (!disposed && currentGame?.status === "active" && currentGame.mode === "online" && !busy) {
+  clockTimer = window.setInterval(tickClocks, 100);
+  abortRefreshTimer = window.setInterval(() => {
+    if (!disposed && currentGame?.status === "active" && currentGame.mode === "online" && !busy && shell) {
       const chess = loadChess(currentGame.pgn, currentGame.fen);
       const turnPlayerId = chess.turn() === "w" ? currentGame.white_id : currentGame.black_id;
       if (profile && turnPlayerId !== profile.id) {
-        renderCurrent();
+        syncView();
       }
     }
   }, 60 * 1000);
 
   const onVisible = () => {
-    if (document.visibilityState === "visible") {
-      loadAndRender(false);
-    }
+    if (document.visibilityState === "visible") loadAndSync(false);
   };
+  const onOnline = () => loadAndSync(false);
   document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("online", onOnline);
 
   return () => {
     disposed = true;
+    disposeShell();
+    document.removeEventListener("keydown", onKeyDown);
     document.removeEventListener("visibilitychange", onVisible);
-    if (timer) window.clearInterval(timer);
-    if (channel && sb) {
-      sb.removeChannel(channel);
-    }
+    window.removeEventListener("online", onOnline);
+    if (clockTimer) window.clearInterval(clockTimer);
+    if (abortRefreshTimer) window.clearInterval(abortRefreshTimer);
+    if (channel && sb) sb.removeChannel(channel);
   };
 }

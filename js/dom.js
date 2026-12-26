@@ -98,6 +98,8 @@ export function formatEndReason(reason) {
     resignation: "Resignation",
     agreement: "Draw by agreement",
     result_only: "Result only",
+    timeout: "Time out",
+    timeout_draw: "Time out (draw — insufficient material)",
     aborted_agreement: "Aborted by agreement",
     aborted_timeout: "Aborted (24h inactive)",
     player_removed: "Cancelled (player removed)",
@@ -105,6 +107,31 @@ export function formatEndReason(reason) {
     rejected_by_opponent: "Rejected by opponent",
   };
   return labels[reason] || "";
+}
+
+export function formatTimeControl(initialMs, incrementMs) {
+  if (initialMs === null || initialMs === undefined) return "";
+  const mins = Math.round(initialMs / 60000);
+  const inc = Math.round((incrementMs || 0) / 1000);
+  return `${mins}+${inc}`;
+}
+
+export function formatClock(ms) {
+  if (ms === null || ms === undefined) return "";
+  const clamped = Math.max(0, ms);
+  if (clamped < 20000) {
+    const secs = Math.floor(clamped / 1000);
+    const tenths = Math.floor((clamped % 1000) / 100);
+    return `0:${String(secs).padStart(2, "0")}.${tenths}`;
+  }
+  const totalSec = Math.ceil(clamped / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
 export function formatResultLabel(result) {

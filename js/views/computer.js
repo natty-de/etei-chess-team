@@ -1,0 +1,522 @@
+import { createBoard } from "../board.js";
+import { Chess, buildReplaySnapshots, pairMoves } from "../chess-engine.js";
+import {
+  checkEngineLock,
+  createMuteButton,
+  renderEngineLockedView,
+} from "../components.js";
+import { clear, confirmDialog, el, loadingState } from "../dom.js";
+import { createStockfish } from "../engine.js";
+import { buildGamePgn, copyText, downloadFile } from "../export.js";
+import { playSound } from "../sound.js";
+import { setPendingComputerReview } from "./review.js";
+
+const LEVEL_SETTINGS = {
+  1: { skillLevel: 0, depth: 2, movetime: 150, label: "Level 1 (Beginner)" },
+  2: { skillLevel: 3, depth: 3, movetime: 200, label: "Level 2" },
+  3: { skillLevel: 6, depth: 5, movetime: 300, label: "Level 3" },
+  4: { skillLevel: 9, depth: 6, movetime: 400, label: "Level 4" },
+  5: { skillLevel: 12, depth: 8, movetime: 550, label: "Level 5" },
+  6: { skillLevel: 15, depth: 9, movetime: 750, label: "Level 6" },
+  7: { skillLevel: 18, depth: 11, movetime: 1000, label: "Level 7" },
+  8: { skillLevel: 20, depth: 13, movetime: 1400, label: "Level 8 (Strongest)" },
+};
+
+export function renderComputer(container, { profile }) {
+  clear(container);
+  container.appendChild(loadingState("Loading..."));
+
+  let disposed = false;
+  let engine = null;
+  let playShell = null;
+  let chess = new Chess();
+  let humanColor = "w";
+  let selectedColorChoice = "w";
+  let level = 3;
+  let flipped = false;
+  let thinking = false;
+  let gameOver = false;
+  let gameResult = "";
+  let endReason = "";
+  let endText = "";
+  let replayPly = null; // null = live latest
+  let lastSnapshots = [];
+
+  function disposePlayShell() {
+    if (playShell) {
+      playShell.board.destroy();
+      playShell = null;
+    }
+  }
+
+  function cleanup() {
+    disposed = true;
+    document.removeEventListener("keydown", onKeyDown);
+    if (engine) {
+      engine.dispose();
+      engine = null;
+    }
+    disposePlayShell();
+  }
+
+  function ensureEngine() {
+    if (!engine) engine = createStockfish();
+    return engine;
+  }
+
+  function checkFinished() {
+    if (!chess.isGameOver()) return false;
+    gameOver = true;
+    if (chess.isCheckmate()) {
+      const winner = chess.turn() === "w" ? "b" : "w";
+      gameResult = winner === "w" ? "1-0" : "0-1";
+      endReason = "checkmate";
+      endText = winner === humanColor ? "Checkmate — You win!" : "Checkmate — Computer wins.";
+    } else if (chess.isStalemate()) {
+      gameResult = "1/2-1/2";
+      endReason = "stalemate";
+      endText = "Draw by stalemate.";
+    } else if (chess.isInsufficientMaterial()) {
+      gameResult = "1/2-1/2";
+      endReason = "insufficient_material";
+      endText = "Draw by insufficient material.";
+    } else if (chess.isThreefoldRepetition()) {
+      gameResult = "1/2-1/2";
+      endReason = "threefold_repetition";
+      endText = "Draw by threefold repetition.";
+    } else {
+      gameResult = "1/2-1/2";
+      endReason = "fifty_move_rule";
+      endText = "Draw by 50-move rule.";
+    }
+    playSound("end");
+    return true;
+  }
+
+  function getActivePly(snaps) {
+    if (!snaps.length) return 0;
+    if (replayPly === null || replayPly >= snaps.length) return snaps.length - 1;
+    return Math.max(0, replayPly);
+  }
+
+  function stepPly(val, isAbsolute = false) {
+    if (!lastSnapshots.length) return;
+    const maxPly = lastSnapshots.length - 1;
+    const cur = getActivePly(lastSnapshots);
+    const next = isAbsolute
+      ? Math.max(0, Math.min(maxPly, val))
+      : Math.max(0, Math.min(maxPly, cur + val));
+    if (next === cur) return;
+    replayPly = next === maxPly ? null : next;
+    if (!isAbsolute) playSound("move");
+    syncPlaying();
+  }
+
+  function exportCurrentPgn() {
+    const wName = humanColor === "w" ? (profile?.display_name || "Player") : `Stockfish Lv ${level}`;
+    const bName = humanColor === "b" ? (profile?.display_name || "Player") : `Stockfish Lv ${level}`;
+    return buildGamePgn(
+      {
+        id: "computer",
+        result: gameResult || "*",
+        end_reason: endReason,
+        pgn: chess.pgn(),
+        created_at: new Date().toISOString(),
+        time_initial_ms: null,
+        time_increment_ms: null,
+      },
+      wName,
+      bName,
+    );
+  }
+
+  async function maybeComputerMove() {
+    if (disposed || gameOver || chess.turn() === humanColor) return;
+    thinking = true;
+    syncPlaying();
+    try {
+      const sf = ensureEngine();
+      const cfg = LEVEL_SETTINGS[level] || LEVEL_SETTINGS[3];
+      const fenNow = chess.fen();
+      const res = await sf.analyze(fenNow, {
+        skillLevel: cfg.skillLevel,
+        depth: cfg.depth,
+        movetime: cfg.movetime,
+      });
+      if (disposed || gameOver || chess.fen() !== fenNow) return;
+      if (res?.bestMove) {
+        const from = res.bestMove.slice(0, 2);
+        const to = res.bestMove.slice(2, 4);
+        const promotion = res.bestMove.length >= 5 ? res.bestMove[4] : undefined;
+        const played = chess.move(promotion ? { from, to, promotion } : { from, to });
+        if (played) {
+          replayPly = null;
+          if (!checkFinished()) {
+            if (chess.inCheck()) playSound("check");
+            else if (played.flags.includes("c") || played.flags.includes("e")) playSound("capture");
+            else playSound("move");
+          }
+        }
+      }
+    } catch {
+      if (!disposed) endText = "Engine error — please try Undo or New game.";
+    } finally {
+      thinking = false;
+      if (!disposed) syncPlaying();
+    }
+  }
+
+  function startNewGame() {
+    chess = new Chess();
+    gameOver = false;
+    gameResult = "";
+    endReason = "";
+    endText = "";
+    thinking = false;
+    replayPly = null;
+    humanColor = selectedColorChoice === "random"
+      ? (Math.random() < 0.5 ? "w" : "b")
+      : selectedColorChoice;
+    flipped = humanColor === "b";
+    mountPlayShell();
+    syncPlaying();
+    if (humanColor === "b") {
+      maybeComputerMove();
+    }
+  }
+
+  function renderSetup() {
+    disposePlayShell();
+    const levelSelect = el(
+      "select",
+      { class: "select" },
+      ...Object.entries(LEVEL_SETTINGS).map(([k, v]) =>
+        el("option", { value: k, text: v.label, selected: Number(k) === level }),
+      ),
+    );
+    levelSelect.addEventListener("change", () => {
+      level = Number(levelSelect.value);
+    });
+
+    const colorSeg = el("div", { class: "tabs" });
+    function syncColors() {
+      clear(colorSeg);
+      for (const [k, label] of [
+        ["w", "White"],
+        ["random", "Random"],
+        ["b", "Black"],
+      ]) {
+        colorSeg.appendChild(
+          el("button", {
+            type: "button",
+            class: selectedColorChoice === k ? "active" : "",
+            text: label,
+            onClick: () => {
+              selectedColorChoice = k;
+              syncColors();
+            },
+          }),
+        );
+      }
+    }
+    syncColors();
+
+    clear(container);
+    container.appendChild(
+      el(
+        "div",
+        { class: "stack", style: "max-width: 460px; margin: 0 auto;" },
+        el(
+          "div",
+          { class: "card stack" },
+          el("h1", { text: "Play vs computer" }),
+          el("p", {
+            class: "small muted",
+            style: "margin: 0;",
+            text: "Practice against Stockfish in your browser. Computer games are never saved and do not affect standings.",
+          }),
+          el("div", { class: "form-field" }, el("label", { text: "Strength" }), levelSelect),
+          el("div", { class: "form-field" }, el("label", { text: "Your color" }), colorSeg),
+          el("button", {
+            type: "button",
+            class: "btn btn-primary btn-block",
+            text: "Start game",
+            onClick: startNewGame,
+          }),
+          el("a", { href: "#/", class: "btn btn-ghost", text: "Back to home" }),
+        ),
+      ),
+    );
+  }
+
+  function mountPlayShell() {
+    disposePlayShell();
+
+    const board = createBoard({ interactive: true });
+    const topNameEl = el("span", { class: "player-bar-name" });
+    const botNameEl = el("span", { class: "player-bar-name" });
+    const levelBadge = el("span", { class: "badge badge-cyan", text: `Level ${level}` });
+    const statusEl = el("div", { style: "font-weight: 600;" });
+    const undoBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm",
+      text: "Undo",
+      onClick: () => {
+        if (thinking || gameOver || chess.history().length === 0) return;
+        chess.undo();
+        if (chess.turn() !== humanColor && chess.history().length > 0) chess.undo();
+        replayPly = null;
+        syncPlaying();
+      },
+    });
+    const resignBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-danger",
+      text: "Resign",
+      onClick: async () => {
+        const ok = await confirmDialog({
+          title: "Resign against computer?",
+          message: "This game is not saved.",
+          confirmLabel: "Resign",
+          danger: true,
+        });
+        if (!ok) return;
+        if (engine) engine.stop();
+        gameOver = true;
+        gameResult = humanColor === "w" ? "0-1" : "1-0";
+        endReason = "resignation";
+        endText = "You resigned.";
+        playSound("end");
+        syncPlaying();
+      },
+    });
+    const newGameBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-ghost",
+      text: "New game",
+      onClick: () => {
+        if (engine) engine.stop();
+        renderSetup();
+      },
+    });
+    const reviewBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-primary",
+      hidden: true,
+      text: "Review game",
+      onClick: () => {
+        if (engine) engine.stop();
+        const wName = humanColor === "w" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
+        const bName = humanColor === "b" ? (profile?.display_name || "You") : `Stockfish Lv ${level}`;
+        setPendingComputerReview({
+          pgn: chess.pgn(),
+          result: gameResult || "*",
+          whiteName: wName,
+          blackName: bName,
+        });
+        window.location.hash = "#/computer/review";
+      },
+    });
+    const flipBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-ghost",
+      text: "Flip",
+      onClick: () => {
+        flipped = !flipped;
+        syncPlaying();
+      },
+    });
+
+    const firstBtn = el("button", { type: "button", class: "btn btn-sm", text: "« Start", onClick: () => stepPly(0, true) });
+    const prevBtn = el("button", { type: "button", class: "btn btn-sm", text: "‹ Back", onClick: () => stepPly(-1) });
+    const nextBtn = el("button", { type: "button", class: "btn btn-sm", text: "Forward ›", onClick: () => stepPly(1) });
+    const endBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm",
+      text: "End »",
+      onClick: () => stepPly(Math.max(0, lastSnapshots.length - 1), true),
+    });
+    const counterEl = el("span", { class: "small muted" });
+    const movesSlot = el("div");
+    const copyFeedback = el("span", { class: "small", style: "color: var(--cyan-bright);" });
+
+    const layout = el(
+      "div",
+      { class: "game-layout has-sidebar" },
+      el(
+        "div",
+        { class: "board-shell" },
+        el("div", { class: "player-bar" }, topNameEl),
+        board.element,
+        el("div", { class: "player-bar" }, botNameEl),
+      ),
+      el(
+        "div",
+        { class: "card stack-sm" },
+        el("div", { class: "row-between" }, levelBadge, el("div", { class: "row" }, flipBtn, createMuteButton())),
+        statusEl,
+        el("div", { class: "row" }, undoBtn, resignBtn, newGameBtn, reviewBtn),
+        el("div", { class: "divider" }),
+        el("div", { class: "replay-controls" }, firstBtn, prevBtn, nextBtn, endBtn),
+        counterEl,
+        movesSlot,
+        el("div", { class: "divider" }),
+        el(
+          "div",
+          { class: "export-row" },
+          el("button", {
+            type: "button",
+            class: "btn btn-sm btn-ghost",
+            text: "Copy PGN",
+            onClick: async () => {
+              const ok = await copyText(exportCurrentPgn());
+              copyFeedback.textContent = ok ? "PGN copied!" : "Copy failed";
+            },
+          }),
+          el("button", {
+            type: "button",
+            class: "btn btn-sm btn-ghost",
+            text: "Download .pgn",
+            onClick: () => downloadFile(`computer-lv${level}.pgn`, exportCurrentPgn(), "application/x-chess-pgn"),
+          }),
+        ),
+        copyFeedback,
+        el("div", { class: "small dim", text: "Practice game — not saved or counted in standings." }),
+      ),
+    );
+
+    clear(container);
+    container.appendChild(layout);
+
+    playShell = {
+      board,
+      topNameEl,
+      botNameEl,
+      statusEl,
+      undoBtn,
+      resignBtn,
+      reviewBtn,
+      firstBtn,
+      prevBtn,
+      nextBtn,
+      endBtn,
+      counterEl,
+      movesSlot,
+    };
+  }
+
+  function syncPlaying() {
+    if (!playShell || disposed) return;
+    const s = playShell;
+
+    const snapshots = buildReplaySnapshots(chess.pgn());
+    lastSnapshots = snapshots;
+    const maxPly = snapshots.length - 1;
+    const activePly = getActivePly(snapshots);
+    const snap = snapshots[activePly];
+    const viewingLatest = activePly === maxPly;
+    const canMove = !gameOver && !thinking && viewingLatest && chess.turn() === humanColor;
+
+    // Update Chessground in place — zero blink, smooth piece slide!
+    s.board.update({
+      fen: snap.fen,
+      orientation: flipped ? "b" : "w",
+      interactive: canMove,
+      allowedColor: humanColor,
+      lastMove: snap.lastMove,
+      onMove: ({ from, to, promotion }) => {
+        const played = chess.move(promotion ? { from, to, promotion } : { from, to });
+        if (!played) return;
+        replayPly = null;
+        if (!checkFinished()) {
+          if (chess.inCheck()) playSound("check");
+          else if (played.flags.includes("c") || played.flags.includes("e")) playSound("capture");
+          else playSound("move");
+        }
+        syncPlaying();
+        if (!gameOver) maybeComputerMove();
+      },
+    });
+
+    const humanName = profile?.display_name || "You";
+    const botName = `Stockfish Lv ${level}`;
+    s.topNameEl.textContent = flipped ? humanName : botName;
+    s.botNameEl.textContent = flipped ? botName : humanName;
+
+    let statusText;
+    if (gameOver) statusText = endText;
+    else if (!viewingLatest) statusText = `Viewing move ${activePly} of ${maxPly} — press End » to keep playing.`;
+    else if (thinking) statusText = `Stockfish (Level ${level}) is thinking...`;
+    else if (chess.inCheck()) statusText = "Your turn — check!";
+    else statusText = "Your turn — drag or tap to move.";
+
+    s.statusEl.textContent = statusText;
+    s.statusEl.style.color = gameOver ? "var(--cyan-bright)" : "var(--text)";
+
+    s.undoBtn.disabled = thinking || maxPly === 0 || gameOver;
+    s.resignBtn.disabled = gameOver;
+    s.reviewBtn.hidden = !(gameOver && maxPly > 0);
+    s.firstBtn.disabled = activePly === 0;
+    s.prevBtn.disabled = activePly === 0;
+    s.nextBtn.disabled = activePly === maxPly;
+    s.endBtn.disabled = activePly === maxPly;
+    s.counterEl.textContent = maxPly === 0 ? "Starting position" : `Move ${activePly} / ${maxPly}`;
+
+    clear(s.movesSlot);
+    if (maxPly === 0) {
+      s.movesSlot.appendChild(el("div", { class: "small dim", text: "No moves yet." }));
+    } else {
+      const pairs = pairMoves(snapshots);
+      const list = el("div", { class: "moves-list" });
+      let activeBtn = null;
+      for (const pair of pairs) {
+        list.appendChild(el("span", { class: "move-num", text: `${pair.moveNumber}.` }));
+        for (const sideSnap of [pair.white, pair.black]) {
+          if (!sideSnap) {
+            list.appendChild(el("span"));
+            continue;
+          }
+          const isActive = activePly === sideSnap.ply;
+          const btn = el("button", {
+            type: "button",
+            class: `move-btn${isActive ? " active" : ""}`,
+            text: sideSnap.san,
+            onClick: () => stepPly(sideSnap.ply, true),
+          });
+          if (isActive) activeBtn = btn;
+          list.appendChild(btn);
+        }
+      }
+      s.movesSlot.appendChild(list);
+      if (activeBtn) activeBtn.scrollIntoView({ block: "nearest", behavior: "auto" });
+    }
+  }
+
+  function onKeyDown(e) {
+    if (!playShell) return;
+    const tag = e.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      stepPly(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      stepPly(1);
+    }
+  }
+
+  document.addEventListener("keydown", onKeyDown);
+
+  (async () => {
+    const activeId = await checkEngineLock(profile);
+    if (disposed) return;
+    if (activeId) {
+      clear(container);
+      renderEngineLockedView(container, activeId, "Play vs computer");
+      return;
+    }
+    renderSetup();
+  })();
+
+  return cleanup;
+}

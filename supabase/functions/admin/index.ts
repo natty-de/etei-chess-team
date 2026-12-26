@@ -1,8 +1,90 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
+import { Chess } from "https://esm.sh/chess.js@1.4.0";
 import { corsHeaders, errorResponse, jsonResponse } from "../_shared/cors.ts";
 
+const INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 const USERNAME_RE = /^[a-z0-9_]{3,24}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RESULTS = new Set(["1-0", "0-1", "1/2-1/2"]);
+const MIN_TIME_INITIAL_MS = 60 * 1000;
+const MAX_TIME_INITIAL_MS = 180 * 60 * 1000;
+const MAX_TIME_INCREMENT_MS = 60 * 1000;
+
+function parseGameId(raw: unknown): number | null {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  return n;
+}
+
+function parseTimeControl(rawInitial: unknown, rawInc: unknown): {
+  valid: boolean;
+  initialMs: number | null;
+  incrementMs: number | null;
+  error?: string;
+} {
+  if (rawInitial === null || rawInitial === undefined || rawInitial === "") {
+    return { valid: true, initialMs: null, incrementMs: null };
+  }
+  const initialMs = Number(rawInitial);
+  const incrementMs = rawInc === null || rawInc === undefined || rawInc === "" ? 0 : Number(rawInc);
+  if (!Number.isInteger(initialMs) || initialMs < MIN_TIME_INITIAL_MS || initialMs > MAX_TIME_INITIAL_MS) {
+    return { valid: false, initialMs: null, incrementMs: null, error: "Initial time must be between 1 and 180 minutes." };
+  }
+  if (!Number.isInteger(incrementMs) || incrementMs < 0 || incrementMs > MAX_TIME_INCREMENT_MS) {
+    return { valid: false, initialMs: null, incrementMs: null, error: "Increment must be between 0 and 60 seconds." };
+  }
+  return { valid: true, initialMs, incrementMs };
+}
+
+function validateAndNormalizePgn(rawPgn: string): { valid: boolean; pgn: string; fen: string; chess?: Chess; error?: string } {
+  const trimmed = rawPgn.trim();
+  if (!trimmed) {
+    return { valid: true, pgn: "", fen: INITIAL_FEN };
+  }
+  const chess = new Chess();
+  try {
+    chess.loadPgn(trimmed);
+  } catch {
+    return { valid: false, pgn: "", fen: INITIAL_FEN, error: "Invalid PGN or illegal move sequence." };
+  }
+  const moves = chess.history();
+  if (moves.length === 0) {
+    return { valid: true, pgn: "", fen: INITIAL_FEN };
+  }
+  // Rebuild clean movetext without arbitrary pasted headers
+  const clean = new Chess();
+  for (const san of moves) {
+    const ok = clean.move(san);
+    if (!ok) {
+      return { valid: false, pgn: "", fen: INITIAL_FEN, error: `Illegal move: ${san}` };
+    }
+  }
+  return { valid: true, pgn: clean.pgn(), fen: clean.fen(), chess: clean };
+}
+
+function detectEndReasonFromChess(chess: Chess | undefined, fallback: string): string {
+  if (!chess) return fallback;
+  if (chess.isCheckmate()) return "checkmate";
+  if (chess.isStalemate()) return "stalemate";
+  if (chess.isInsufficientMaterial()) return "insufficient_material";
+  if (chess.isThreefoldRepetition()) return "threefold_repetition";
+  if (chess.isDrawByFiftyMoves()) return "fifty_move_rule";
+  return fallback;
+}
+
+function parseFinishedDate(raw: unknown): string {
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    // Support YYYY-MM-DD or full ISO string
+    const str = raw.trim();
+    const parsed = /^\d{4}-\d{2}-\d{2}$/.test(str)
+      ? Date.parse(`${str}T12:00:00Z`)
+      : Date.parse(str);
+    if (Number.isFinite(parsed)) {
+      return new Date(parsed).toISOString();
+    }
+  }
+  return new Date().toISOString();
+}
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
@@ -58,6 +140,17 @@ Deno.serve(async (req: Request) => {
 
   const action = typeof body.action === "string" ? body.action : "";
 
+  async function hasBusyGame(playerId: string): Promise<boolean> {
+    const { data, error } = await admin
+      .from("games")
+      .select("id")
+      .in("status", ["active", "awaiting_confirmation"])
+      .or(`white_id.eq.${playerId},black_id.eq.${playerId}`)
+      .limit(1);
+    if (error) throw new Error("Could not check active games.");
+    return (data?.length ?? 0) > 0;
+  }
+
   try {
     switch (action) {
       case "list": {
@@ -70,6 +163,17 @@ Deno.serve(async (req: Request) => {
 
         if (error) return errorResponse("Could not load players.", 500);
         return jsonResponse({ players: players ?? [] });
+      }
+
+      case "list_games": {
+        const { data: games, error } = await admin
+          .from("games")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(200);
+
+        if (error) return errorResponse("Could not load games.", 500);
+        return jsonResponse({ games: games ?? [] });
       }
 
       case "add": {
@@ -125,7 +229,6 @@ Deno.serve(async (req: Request) => {
           .single();
 
         if (profileError) {
-          // Roll back auth user so no orphan account remains
           await admin.auth.admin.deleteUser(newUserId);
           return errorResponse("Could not create player profile.", 500);
         }
@@ -135,9 +238,7 @@ Deno.serve(async (req: Request) => {
 
       case "remove": {
         const playerId = typeof body.player_id === "string" ? body.player_id.trim() : "";
-        if (!UUID_RE.test(playerId)) {
-          return errorResponse("Invalid player ID.");
-        }
+        if (!UUID_RE.test(playerId)) return errorResponse("Invalid player ID.");
         if (playerId === caller.id) {
           return errorResponse("You cannot remove your own admin account.", 400);
         }
@@ -148,52 +249,339 @@ Deno.serve(async (req: Request) => {
           .eq("id", playerId)
           .maybeSingle();
 
-        if (targetError || !target) {
-          return errorResponse("Player not found.", 404);
-        }
-        if (target.role !== "player") {
-          return errorResponse("Only player accounts can be removed here.", 400);
-        }
-        if (!target.active) {
-          return errorResponse("This player is already removed.", 409);
-        }
+        if (targetError || !target) return errorResponse("Player not found.", 404);
+        if (target.role !== "player") return errorResponse("Only player accounts can be removed here.", 400);
+        if (!target.active) return errorResponse("This player is already removed.", 409);
 
         const { error: updateProfileError } = await admin
           .from("profiles")
           .update({ active: false })
           .eq("id", playerId);
 
-        if (updateProfileError) {
-          return errorResponse("Could not deactivate player.", 500);
-        }
+        if (updateProfileError) return errorResponse("Could not deactivate player.", 500);
 
-        // Block future logins and token refreshes
-        const { error: banError } = await admin.auth.admin.updateUserById(playerId, {
-          ban_duration: "876600h",
-        });
-        if (banError) {
-          console.error("ban error:", banError);
-        }
-
-        // Cancel all open games (keep finished games intact)
         const nowIso = new Date().toISOString();
-        const { error: cancelGamesError } = await admin
+        await Promise.all([
+          admin.auth.admin.updateUserById(playerId, { ban_duration: "876600h" }),
+          admin
+            .from("games")
+            .update({
+              status: "cancelled",
+              end_reason: "player_removed",
+              draw_offer_by: null,
+              abort_request_by: null,
+              turn_started_at: null,
+              finished_at: nowIso,
+            })
+            .in("status", ["invited", "active", "awaiting_confirmation"])
+            .or(`white_id.eq.${playerId},black_id.eq.${playerId}`),
+        ]);
+
+        return jsonResponse({ removed: true, player_id: playerId });
+      }
+
+      case "reset_player_password": {
+        const playerId = typeof body.player_id === "string" ? body.player_id.trim() : "";
+        const password = typeof body.password === "string" ? body.password : "";
+        if (!UUID_RE.test(playerId)) return errorResponse("Invalid player ID.");
+        if (password.length < 6) {
+          return errorResponse("New password must be at least 6 characters.");
+        }
+
+        const { data: target } = await admin
+          .from("profiles")
+          .select("id, role, active")
+          .eq("id", playerId)
+          .maybeSingle();
+
+        if (!target || target.role !== "player") {
+          return errorResponse("Player not found.", 404);
+        }
+
+        const { error } = await admin.auth.admin.updateUserById(playerId, { password });
+        if (error) {
+          return errorResponse(error.message || "Could not update password.", 500);
+        }
+        return jsonResponse({ updated: true, player_id: playerId });
+      }
+
+      case "create_game": {
+        const kind = body.kind === "recorded" ? "recorded" : body.kind === "challenge" ? "challenge" : null;
+        const whiteId = typeof body.white_id === "string" ? body.white_id.trim() : "";
+        const blackId = typeof body.black_id === "string" ? body.black_id.trim() : "";
+        const mode = body.mode === "online" || body.mode === "board" ? body.mode : "board";
+
+        if (!kind) return errorResponse("Invalid game creation kind.");
+        if (!UUID_RE.test(whiteId) || !UUID_RE.test(blackId)) {
+          return errorResponse("Please select two valid players.");
+        }
+        if (whiteId === blackId) {
+          return errorResponse("White and Black must be different players.");
+        }
+
+        const tc =
+          mode === "online"
+            ? parseTimeControl(body.time_initial_ms, body.time_increment_ms)
+            : { valid: true, initialMs: null, incrementMs: null };
+        if (!tc.valid) return errorResponse(tc.error || "Invalid time control.");
+
+        const { data: pair } = await admin
+          .from("profiles")
+          .select("id, role, active")
+          .in("id", [whiteId, blackId]);
+
+        const whiteProfile = pair?.find((p) => p.id === whiteId);
+        const blackProfile = pair?.find((p) => p.id === blackId);
+        if (
+          !whiteProfile || whiteProfile.role !== "player" ||
+          !blackProfile || blackProfile.role !== "player"
+        ) {
+          return errorResponse("Both accounts must be players (admin cannot play).");
+        }
+
+        const nowIso = new Date().toISOString();
+
+        if (kind === "challenge") {
+          if (!whiteProfile.active || !blackProfile.active) {
+            return errorResponse("Both players must be active to start a live game.");
+          }
+          const [wBusy, bBusy] = await Promise.all([hasBusyGame(whiteId), hasBusyGame(blackId)]);
+          if (wBusy) return errorResponse("White player already has an active game.", 409);
+          if (bBusy) return errorResponse("Black player already has an active game.", 409);
+
+          const { data: inserted, error } = await admin
+            .from("games")
+            .insert({
+              white_id: whiteId,
+              black_id: blackId,
+              challenger_id: whiteId,
+              mode,
+              status: "active",
+              fen: INITIAL_FEN,
+              pgn: "",
+              last_move_at: nowIso,
+              time_initial_ms: tc.initialMs,
+              time_increment_ms: tc.initialMs !== null ? tc.incrementMs : null,
+              white_time_ms: tc.initialMs,
+              black_time_ms: tc.initialMs,
+              turn_started_at: null,
+              recorded_by_admin: true,
+            })
+            .select()
+            .single();
+
+          if (error) return errorResponse("Could not create active game.", 500);
+          return jsonResponse({ game: inserted });
+        }
+
+        // Recorded finished game (immediately public!)
+        const result = typeof body.result === "string" ? body.result : "";
+        if (!RESULTS.has(result)) {
+          return errorResponse("Please choose a valid result (1-0, 0-1, or 1/2-1/2).");
+        }
+        const resultOnly = body.result_only === true;
+        const finishedAt = parseFinishedDate(body.finished_at);
+
+        let pgn = "";
+        let fen = INITIAL_FEN;
+        let endReason = "result_only";
+
+        if (!resultOnly) {
+          const parsed = validateAndNormalizePgn(typeof body.pgn === "string" ? body.pgn : "");
+          if (!parsed.valid) return errorResponse(parsed.error || "Invalid PGN.");
+          pgn = parsed.pgn;
+          fen = parsed.fen;
+          const providedReason = typeof body.end_reason === "string" && body.end_reason.trim()
+            ? body.end_reason.trim()
+            : result === "1/2-1/2" ? "agreement" : "resignation";
+          endReason = pgn
+            ? detectEndReasonFromChess(parsed.chess, providedReason)
+            : "result_only";
+        }
+
+        const { data: inserted, error } = await admin
+          .from("games")
+          .insert({
+            white_id: whiteId,
+            black_id: blackId,
+            challenger_id: whiteId,
+            mode,
+            status: "finished",
+            result,
+            end_reason: endReason,
+            pgn,
+            fen,
+            last_move_at: finishedAt,
+            created_at: finishedAt,
+            finished_at: finishedAt,
+            time_initial_ms: tc.initialMs,
+            time_increment_ms: tc.initialMs !== null ? tc.incrementMs : null,
+            recorded_by_admin: true,
+          })
+          .select()
+          .single();
+
+        if (error) return errorResponse("Could not record game.", 500);
+        return jsonResponse({ game: inserted });
+      }
+
+      case "accept_challenge": {
+        const gameId = parseGameId(body.game_id);
+        if (!gameId) return errorResponse("Invalid game ID.");
+
+        const { data: game } = await admin.from("games").select("*").eq("id", gameId).maybeSingle();
+        if (!game) return errorResponse("Game not found.", 404);
+        if (game.status !== "invited") return errorResponse("This challenge is not pending.", 409);
+
+        const [pairRes, wBusy, bBusy] = await Promise.all([
+          admin.from("profiles").select("id, role, active").in("id", [game.white_id, game.black_id]),
+          hasBusyGame(game.white_id),
+          hasBusyGame(game.black_id),
+        ]);
+
+        const bothActive =
+          (pairRes.data?.length ?? 0) === 2 &&
+          pairRes.data!.every((p) => p.active && p.role === "player");
+        if (!bothActive) return errorResponse("Both players must be active.", 409);
+        if (wBusy || bBusy) return errorResponse("One of the players already has an active game.", 409);
+
+        const rand = new Uint32Array(1);
+        crypto.getRandomValues(rand);
+        const swap = (rand[0] & 1) === 1;
+        const whiteId = swap ? game.black_id : game.white_id;
+        const blackId = swap ? game.white_id : game.black_id;
+        const nowIso = new Date().toISOString();
+
+        const { data: updated, error } = await admin
+          .from("games")
+          .update({
+            white_id: whiteId,
+            black_id: blackId,
+            status: "active",
+            fen: INITIAL_FEN,
+            pgn: "",
+            last_move_at: nowIso,
+            white_time_ms: game.time_initial_ms,
+            black_time_ms: game.time_initial_ms,
+            turn_started_at: null,
+          })
+          .eq("id", gameId)
+          .eq("status", "invited")
+          .select()
+          .maybeSingle();
+
+        if (error) return errorResponse("Could not accept challenge.", 500);
+        if (!updated) return errorResponse("Challenge was already updated.", 409);
+        return jsonResponse({ game: updated });
+      }
+
+      case "cancel_challenge": {
+        const gameId = parseGameId(body.game_id);
+        if (!gameId) return errorResponse("Invalid game ID.");
+
+        const { data: updated, error } = await admin
           .from("games")
           .update({
             status: "cancelled",
-            end_reason: "player_removed",
-            draw_offer_by: null,
-            abort_request_by: null,
-            finished_at: nowIso,
+            finished_at: new Date().toISOString(),
           })
-          .in("status", ["invited", "active", "awaiting_confirmation"])
-          .or(`white_id.eq.${playerId},black_id.eq.${playerId}`);
+          .eq("id", gameId)
+          .eq("status", "invited")
+          .select()
+          .maybeSingle();
 
-        if (cancelGamesError) {
-          console.error("cancel open games error:", cancelGamesError);
+        if (error) return errorResponse("Could not cancel challenge.", 500);
+        if (!updated) return errorResponse("Challenge is no longer pending.", 409);
+        return jsonResponse({ game: updated });
+      }
+
+      case "edit_game": {
+        const gameId = parseGameId(body.game_id);
+        if (!gameId) return errorResponse("Invalid game ID.");
+
+        const { data: existing } = await admin.from("games").select("*").eq("id", gameId).maybeSingle();
+        if (!existing) return errorResponse("Game not found.", 404);
+        if (existing.status !== "finished") {
+          return errorResponse("Only finished games can be edited.");
         }
 
-        return jsonResponse({ removed: true, player_id: playerId });
+        const whiteId = typeof body.white_id === "string" ? body.white_id.trim() : existing.white_id;
+        const blackId = typeof body.black_id === "string" ? body.black_id.trim() : existing.black_id;
+        const result = typeof body.result === "string" ? body.result : existing.result;
+
+        if (!UUID_RE.test(whiteId) || !UUID_RE.test(blackId) || whiteId === blackId) {
+          return errorResponse("White and Black must be two different valid players.");
+        }
+        if (!RESULTS.has(result)) {
+          return errorResponse("Please choose a valid result.");
+        }
+
+        const { data: pair } = await admin
+          .from("profiles")
+          .select("id, role")
+          .in("id", [whiteId, blackId]);
+        if ((pair?.length ?? 0) !== 2 || !pair!.every((p) => p.role === "player")) {
+          return errorResponse("Both accounts must be players.");
+        }
+
+        const finishedAt = parseFinishedDate(body.finished_at ?? existing.finished_at);
+        const resultOnly = body.result_only === true;
+
+        let pgn = "";
+        let fen = INITIAL_FEN;
+        let endReason = "result_only";
+
+        if (!resultOnly) {
+          const parsed = validateAndNormalizePgn(typeof body.pgn === "string" ? body.pgn : "");
+          if (!parsed.valid) return errorResponse(parsed.error || "Invalid PGN.");
+          pgn = parsed.pgn;
+          fen = parsed.fen;
+          const fallbackReason =
+            typeof body.end_reason === "string" && body.end_reason.trim()
+              ? body.end_reason.trim()
+              : existing.end_reason && existing.end_reason !== "result_only"
+                ? existing.end_reason
+                : result === "1/2-1/2" ? "agreement" : "resignation";
+          endReason = pgn
+            ? detectEndReasonFromChess(parsed.chess, fallbackReason)
+            : "result_only";
+        }
+
+        const challengerId =
+          existing.challenger_id === whiteId || existing.challenger_id === blackId
+            ? existing.challenger_id
+            : whiteId;
+
+        const nowIso = new Date().toISOString();
+        const { data: updated, error } = await admin
+          .from("games")
+          .update({
+            white_id: whiteId,
+            black_id: blackId,
+            challenger_id: challengerId,
+            result,
+            end_reason: endReason,
+            pgn,
+            fen,
+            finished_at: finishedAt,
+            edited_by_admin: true,
+            edited_at: nowIso,
+          })
+          .eq("id", gameId)
+          .select()
+          .single();
+
+        if (error) return errorResponse("Could not update game.", 500);
+        return jsonResponse({ game: updated });
+      }
+
+      case "delete_game": {
+        const gameId = parseGameId(body.game_id);
+        if (!gameId) return errorResponse("Invalid game ID.");
+
+        const { error } = await admin.from("games").delete().eq("id", gameId);
+        if (error) return errorResponse("Could not delete game.", 500);
+        return jsonResponse({ deleted: true, game_id: gameId });
       }
 
       default:

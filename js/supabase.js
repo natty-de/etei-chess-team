@@ -21,6 +21,11 @@ export function usernameToEmail(username) {
   return `${username.trim().toLowerCase()}@${CONFIG.EMAIL_DOMAIN}`;
 }
 
+function functionUrl(name) {
+  const region = CONFIG.FUNCTION_REGION ? `?forceFunctionRegion=${encodeURIComponent(CONFIG.FUNCTION_REGION)}` : "";
+  return `${CONFIG.SUPABASE_URL}/functions/v1/${name}${region}`;
+}
+
 export async function signInWithUsername(username, password) {
   const sb = getSupabase();
   if (!sb) throw new Error("App is not connected to Supabase yet. Check js/config.js.");
@@ -69,23 +74,41 @@ export async function fetchMyProfile() {
   return row || null;
 }
 
-async function callFunction(name, payload) {
+export async function fetchMyRecoveryEmail() {
+  const sb = getSupabase();
+  if (!sb) return null;
+  const { data: sessionData } = await sb.auth.getSession();
+  if (!sessionData?.session) return null;
+
+  const { data, error } = await sb.rpc("get_my_recovery_email");
+  if (error) return null;
+  const row = Array.isArray(data) ? data[0] : data;
+  return row || null;
+}
+
+async function callFunction(name, payload, { requireAuth = true } = {}) {
   const sb = getSupabase();
   if (!sb) throw new Error("App is not connected to Supabase yet.");
 
-  const { data: sessionData } = await sb.auth.getSession();
-  const token = sessionData?.session?.access_token;
-  if (!token) {
-    throw new Error("Please log in first.");
+  const headers = {
+    "Content-Type": "application/json",
+    apikey: CONFIG.SUPABASE_ANON_KEY,
+  };
+
+  if (requireAuth) {
+    const { data: sessionData } = await sb.auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (!token) {
+      throw new Error("Please log in first.");
+    }
+    headers.Authorization = `Bearer ${token}`;
+  } else {
+    headers.Authorization = `Bearer ${CONFIG.SUPABASE_ANON_KEY}`;
   }
 
-  const res = await fetch(`${CONFIG.SUPABASE_URL}/functions/v1/${name}`, {
+  const res = await fetch(functionUrl(name), {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      apikey: CONFIG.SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${token}`,
-    },
+    headers,
     body: JSON.stringify(payload),
   });
 
@@ -105,11 +128,19 @@ async function callFunction(name, payload) {
 }
 
 export function gameAction(payload) {
-  return callFunction("game", payload);
+  return callFunction("game", payload, { requireAuth: true });
 }
 
 export function adminAction(payload) {
-  return callFunction("admin", payload);
+  return callFunction("admin", payload, { requireAuth: true });
+}
+
+export function recoveryAction(payload) {
+  return callFunction("recovery", payload, { requireAuth: true });
+}
+
+export function recoveryPublicAction(payload) {
+  return callFunction("recovery", payload, { requireAuth: false });
 }
 
 export async function fetchStandings() {
@@ -150,12 +181,14 @@ export async function fetchProfilesByIds(ids) {
   return map;
 }
 
-export async function fetchRecentFinishedGames(limit = 15) {
+export async function fetchRecentFinishedGames(limit = 20) {
   const sb = getSupabase();
   if (!sb) return [];
   const { data, error } = await sb
     .from("games")
-    .select("id, white_id, black_id, mode, status, result, end_reason, pgn, finished_at, created_at")
+    .select(
+      "id, white_id, black_id, mode, status, result, end_reason, pgn, finished_at, created_at, time_initial_ms, time_increment_ms, edited_by_admin, recorded_by_admin",
+    )
     .eq("status", "finished")
     .order("finished_at", { ascending: false })
     .limit(limit);
@@ -175,7 +208,9 @@ export async function fetchPlayerPageData(playerId) {
       .maybeSingle(),
     sb
       .from("games")
-      .select("id, white_id, black_id, mode, status, result, end_reason, pgn, finished_at, created_at")
+      .select(
+        "id, white_id, black_id, mode, status, result, end_reason, pgn, finished_at, created_at, time_initial_ms, time_increment_ms, edited_by_admin, recorded_by_admin",
+      )
       .eq("status", "finished")
       .or(`white_id.eq.${playerId},black_id.eq.${playerId}`)
       .order("finished_at", { ascending: false }),
@@ -236,6 +271,19 @@ export async function fetchMyGames(userId) {
     .order("created_at", { ascending: false });
   if (error) throw new Error("Could not load your games.");
   return data || [];
+}
+
+export async function fetchMyActiveGameId(userId) {
+  const sb = getSupabase();
+  if (!sb || !userId) return null;
+  const { data, error } = await sb
+    .from("games")
+    .select("id")
+    .eq("status", "active")
+    .or(`white_id.eq.${userId},black_id.eq.${userId}`)
+    .limit(1);
+  if (error || !data || data.length === 0) return null;
+  return data[0].id;
 }
 
 export async function updateMyProfile({ display_name, bio }) {

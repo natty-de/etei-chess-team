@@ -20,7 +20,7 @@ export function renderLogin(container, { onSignedIn, currentProfile }) {
     autocapitalize: "none",
     spellcheck: "false",
     required: true,
-    placeholder: "e.g. alice",
+    placeholder: "e.g. girmaye",
   });
   const passwordInput = el("input", {
     id: "login-password",
@@ -68,19 +68,14 @@ export function renderLogin(container, { onSignedIn, currentProfile }) {
       text: "Accounts are created by the team admin. Use your username and password.",
     }),
     msgSlot,
-    el(
-      "div",
-      { class: "form-field" },
-      el("label", { for: "login-username", text: "Username" }),
-      usernameInput,
-    ),
-    el(
-      "div",
-      { class: "form-field" },
-      el("label", { for: "login-password", text: "Password" }),
-      passwordInput,
-    ),
+    el("div", { class: "form-field" }, el("label", { for: "login-username", text: "Username" }), usernameInput),
+    el("div", { class: "form-field" }, el("label", { for: "login-password", text: "Password" }), passwordInput),
     submitBtn,
+    el(
+      "div",
+      { style: "text-align: center;" },
+      el("a", { href: "#/forgot", class: "small", text: "Forgot password?" }),
+    ),
   );
 
   container.appendChild(

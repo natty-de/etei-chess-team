@@ -3,12 +3,17 @@ import { clear, el } from "./dom.js";
 import { createBrandMark } from "./pieces.js";
 import { fetchMyProfile, getSupabase, signOut } from "./supabase.js";
 import { renderAdmin } from "./views/admin.js";
+import { renderAnalysis } from "./views/analysis.js";
+import { renderComputer } from "./views/computer.js";
+import { renderCredits } from "./views/credits.js";
 import { renderGame } from "./views/game.js";
 import { renderHome } from "./views/home.js";
 import { renderLogin } from "./views/login.js";
 import { renderPlay } from "./views/play.js";
 import { renderPlayer } from "./views/player.js";
 import { renderProfile } from "./views/profile.js";
+import { renderConfirmEmail, renderForgotPassword, renderResetPassword } from "./views/recovery.js";
+import { renderReview } from "./views/review.js";
 
 const headerEl = document.getElementById("app-header");
 const appEl = document.getElementById("app");
@@ -24,10 +29,18 @@ function parseRoute() {
 
   if (parts.length === 0) return { name: "home" };
   if (parts[0] === "login") return { name: "login" };
+  if (parts[0] === "forgot") return { name: "forgot" };
+  if (parts[0] === "reset" && parts[1]) return { name: "reset", token: parts[1] };
+  if (parts[0] === "confirm-email" && parts[1]) return { name: "confirm-email", token: parts[1] };
   if (parts[0] === "admin") return { name: "admin" };
   if (parts[0] === "play") return { name: "play" };
   if (parts[0] === "profile") return { name: "profile" };
+  if (parts[0] === "computer" && parts[1] === "review") return { name: "computer-review" };
+  if (parts[0] === "computer") return { name: "computer" };
+  if (parts[0] === "analysis") return { name: "analysis" };
+  if (parts[0] === "credits") return { name: "credits" };
   if (parts[0] === "player" && parts[1]) return { name: "player", id: parts[1] };
+  if (parts[0] === "game" && parts[1] && parts[2] === "review") return { name: "review", id: parts[1] };
   if (parts[0] === "game" && parts[1]) return { name: "game", id: parts[1] };
   return { name: "home" };
 }
@@ -36,14 +49,13 @@ function renderHeader(route) {
   clear(headerEl);
   document.title = CONFIG.TEAM_NAME;
 
-  const navItems = [];
-  navItems.push(
+  const navItems = [
     el("a", {
       href: "#/",
       class: `nav-link${route.name === "home" ? " active" : ""}`,
       text: "Home",
     }),
-  );
+  ];
 
   if (currentProfile?.role === "player") {
     navItems.push(
@@ -51,13 +63,6 @@ function renderHeader(route) {
         href: "#/play",
         class: `nav-link${route.name === "play" ? " active" : ""}`,
         text: "Play",
-      }),
-    );
-    navItems.push(
-      el("a", {
-        href: "#/profile",
-        class: `nav-link${route.name === "profile" ? " active" : ""}`,
-        text: "Profile",
       }),
     );
   }
@@ -73,6 +78,13 @@ function renderHeader(route) {
   }
 
   if (currentProfile) {
+    navItems.push(
+      el("a", {
+        href: "#/profile",
+        class: `nav-link${route.name === "profile" ? " active" : ""}`,
+        text: "Profile",
+      }),
+    );
     navItems.push(
       el("button", {
         type: "button",
@@ -130,6 +142,21 @@ function renderRoute() {
     case "game":
       routeCleanup = renderGame(appEl, route.id, { profile: currentProfile });
       break;
+    case "review":
+      routeCleanup = renderReview(appEl, route.id, { profile: currentProfile });
+      break;
+    case "computer":
+      routeCleanup = renderComputer(appEl, { profile: currentProfile });
+      break;
+    case "computer-review":
+      routeCleanup = renderReview(appEl, null, { profile: currentProfile, isComputer: true });
+      break;
+    case "analysis":
+      routeCleanup = renderAnalysis(appEl, { profile: currentProfile });
+      break;
+    case "credits":
+      renderCredits(appEl);
+      break;
     case "login":
       renderLogin(appEl, {
         currentProfile,
@@ -138,8 +165,17 @@ function renderRoute() {
         },
       });
       break;
+    case "forgot":
+      renderForgotPassword(appEl);
+      break;
+    case "reset":
+      renderResetPassword(appEl, route.token);
+      break;
+    case "confirm-email":
+      renderConfirmEmail(appEl, route.token);
+      break;
     case "admin":
-      renderAdmin(appEl, { profile: currentProfile });
+      routeCleanup = renderAdmin(appEl, { profile: currentProfile });
       break;
     case "play":
       routeCleanup = renderPlay(appEl, { profile: currentProfile });

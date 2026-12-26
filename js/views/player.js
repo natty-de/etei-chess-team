@@ -7,10 +7,19 @@ import {
   formatEndReason,
   formatMode,
   formatPoints,
+  formatTimeControl,
   loadingState,
   shortResult,
 } from "../dom.js";
+import { buildAllGamesPgn, buildPlayerCsv, downloadFile } from "../export.js";
 import { fetchPlayerPageData, fetchProfilesByIds } from "../supabase.js";
+
+function safeSlug(name) {
+  return String(name || "player")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "player";
+}
 
 export async function renderPlayer(container, playerId) {
   clear(container);
@@ -68,10 +77,40 @@ export async function renderPlayer(container, playerId) {
       ),
     );
 
+    const exportBar = games.length > 0
+      ? el(
+        "div",
+        { class: "export-row" },
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: "Download all (.pgn)",
+          onClick: () => {
+            const pgn = buildAllGamesPgn(games, profiles);
+            downloadFile(`${safeSlug(profile.display_name)}-games.pgn`, pgn, "application/x-chess-pgn");
+          },
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: "Download all (.csv)",
+          onClick: () => {
+            const csv = buildPlayerCsv(games, profiles);
+            downloadFile(`${safeSlug(profile.display_name)}-games.csv`, csv, "text/csv;charset=utf-8");
+          },
+        }),
+      )
+      : null;
+
     const gamesCard = el(
       "section",
-      { class: "card" },
-      el("div", { class: "card-header" }, el("h2", { text: "Finished games" })),
+      { class: "card stack-sm" },
+      el(
+        "div",
+        { class: "row-between" },
+        el("h2", { text: "Finished games" }),
+        exportBar,
+      ),
     );
 
     if (games.length === 0) {
@@ -88,6 +127,8 @@ export async function renderPlayer(container, playerId) {
         else if (g.result === "0-1") outcome = isWhite ? "Loss" : "Win";
 
         const meta = [colorText, formatMode(g.mode)];
+        const tc = formatTimeControl(g.time_initial_ms, g.time_increment_ms);
+        if (tc) meta.push(tc);
         const reason = formatEndReason(g.end_reason);
         if (reason) meta.push(reason);
         const dateStr = formatDate(g.finished_at || g.created_at);
@@ -105,16 +146,18 @@ export async function renderPlayer(container, playerId) {
                 href: `#/game/${g.id}`,
                 text: `vs ${oppName}`,
               }),
-              el("span", { class: "small dim", text: meta.join(" · ") }),
+              el(
+                "div",
+                { class: "row", style: "gap: 0.35rem;" },
+                el("span", { class: "small dim", text: meta.join(" · ") }),
+                g.edited_by_admin ? el("span", { class: "edited-tag", text: "edited by admin" }) : null,
+              ),
             ),
-            el(
-              "a",
-              {
-                class: "result-pill",
-                href: `#/game/${g.id}`,
-                text: `${outcome} ${shortResult(g.result)}`,
-              },
-            ),
+            el("a", {
+              class: "result-pill",
+              href: `#/game/${g.id}`,
+              text: `${outcome} ${shortResult(g.result)}`,
+            }),
           ),
         );
       }

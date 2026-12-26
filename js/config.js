@@ -4,8 +4,10 @@
 
 export const CONFIG = {
   TEAM_NAME: "ETEI chess team",
+  SITE_URL: "https://natty-de.github.io/etei-chess-team/",
   SUPABASE_URL: "https://dsmjbhsuddtlmlklrlxo.supabase.co",
   SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRzbWpiaHN1ZGR0bG1sa2xybHhvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTgyMjgyNzksImV4cCI6MjExMzgwNDI3OX0.GMcwO90xqf-i6KOy-PpdBH3ujJfo2T7l1mLpqzDqu0A",
+  FUNCTION_REGION: "eu-west-1",
   EMAIL_DOMAIN: "team.example.com",
   CHESS_JS_VERSION: "1.4.0",
 };
