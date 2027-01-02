@@ -29,7 +29,7 @@ async function sha256Hex(input: string): Promise<string> {
 }
 
 function buildSiteUrl(): string {
-  const raw = Deno.env.get("SITE_URL") || "https://natty-de.github.io/etei-chess-team/";
+  const raw = Deno.env.get("SITE_URL") || "https://chess.alboup.com/";
   return raw.endsWith("/") ? raw : `${raw}/`;
 }
 
