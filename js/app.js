@@ -15,7 +15,9 @@ import { renderAnalysis } from "./views/analysis.js";
 import { renderChat } from "./views/chat.js";
 import { renderComputer } from "./views/computer.js";
 import { renderCredits } from "./views/credits.js";
+import { renderDeepReview } from "./views/deep-review.js";
 import { renderGame } from "./views/game.js";
+import { renderGeminiGuide } from "./views/gemini-guide.js";
 import { renderHome } from "./views/home.js";
 import { renderLogin } from "./views/login.js";
 import { renderMyCoach } from "./views/my-coach.js";
@@ -26,6 +28,7 @@ import { renderProfile } from "./views/profile.js";
 import { renderConfirmEmail, renderForgotPassword, renderResetPassword } from "./views/recovery.js";
 import { renderReview } from "./views/review.js";
 import { renderSettings } from "./views/settings.js";
+import { renderSocial } from "./views/social.js";
 
 const headerEl = document.getElementById("app-header");
 const appEl = document.getElementById("app");
@@ -106,6 +109,10 @@ function parseRoute() {
   if (parts[0] === "chat" && parts[1] === "dm" && parts[2]) return { name: "chat-dm", peerId: parts[2] };
   if (parts[0] === "chat") return { name: "chat" };
   if (parts[0] === "my-coach") return { name: "my-coach" };
+  if (parts[0] === "deep-review") return { name: "deep-review" };
+  if (parts[0] === "social") return { name: "social" };
+  if (parts[0] === "invite" && parts[1]) return { name: "invite", code: parts[1] };
+  if (parts[0] === "gemini-guide") return { name: "gemini-guide" };
   if (parts[0] === "play") return { name: "play", challengePeerId: params.get("challenge") || null };
   if (parts[0] === "profile") return { name: "profile" };
   if (parts[0] === "settings") return { name: "settings" };
@@ -157,7 +164,9 @@ function openDrawer() {
         ),
       ),
       el("a", { href: "#/profile", class: "drawer-link", onClick: closeDrawer }, createNavIcon("profile", 19), el("span", { text: "Profile" })),
+      el("a", { href: "#/social", class: "drawer-link", onClick: closeDrawer }, createNavIcon("players", 19), el("span", { text: "Friends & Quick Match" })),
       el("a", { href: "#/my-coach", class: "drawer-link", onClick: closeDrawer }, createNavIcon("coach", 19), el("span", { text: "My Coach" })),
+      el("a", { href: "#/deep-review", class: "drawer-link", onClick: closeDrawer }, createNavIcon("coach", 19), el("span", { text: "Coach Lab" })),
       el("a", { href: "#/computer", class: "drawer-link", onClick: closeDrawer }, createNavIcon("computer", 19), el("span", { text: "Vs Computer" })),
       currentProfile.role === "player"
         ? el("a", { href: "#/play-coach", class: "drawer-link", onClick: closeDrawer }, createNavIcon("coach", 19), el("span", { text: "Play Coach" }))
@@ -459,6 +468,18 @@ function renderRoute() {
       break;
     case "my-coach":
       routeCleanup = renderMyCoach(viewTarget, { profile: currentProfile });
+      break;
+    case "deep-review":
+      routeCleanup = renderDeepReview(viewTarget, { profile: currentProfile });
+      break;
+    case "social":
+      routeCleanup = renderSocial(viewTarget, { profile: currentProfile });
+      break;
+    case "invite":
+      routeCleanup = renderSocial(viewTarget, { profile: currentProfile, inviteCode: route.code });
+      break;
+    case "gemini-guide":
+      renderGeminiGuide(viewTarget);
       break;
     case "analysis":
       routeCleanup = renderAnalysis(viewTarget, { profile: currentProfile, gameId: route.gameId, initialFen: route.fen });
