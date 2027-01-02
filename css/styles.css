@@ -669,7 +669,13 @@ tbody tr:hover {
 
 .player-bar.turn {
   border-color: var(--cyan);
-  box-shadow: 0 0 0 1px var(--cyan-glow);
+  background: var(--cyan-soft);
+  box-shadow: 0 0 0 1px var(--cyan), 0 0 14px var(--cyan-glow);
+}
+
+.player-bar.turn .player-bar-name {
+  color: var(--cyan-bright);
+  font-weight: 700;
 }
 
 .player-bar-name {
@@ -1031,9 +1037,10 @@ tbody tr:hover {
 }
 
 .clock.running {
-  background: var(--cyan-soft);
-  border-color: var(--cyan);
-  color: var(--cyan-bright);
+  background: var(--accent);
+  border-color: var(--cyan-bright);
+  color: var(--on-accent);
+  box-shadow: 0 0 10px var(--cyan-glow);
 }
 
 .clock.low {
@@ -2453,7 +2460,66 @@ body.has-chat-open .help-widget-root {
   cursor: pointer;
 }
 
-/* Phone 360px top menu icons: spread evenly edge-to-edge with zero overflow */
+/* Settings page: PC left sidebar, phone hamburger menu */
+.settings-layout {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.settings-sidebar {
+  position: sticky;
+  top: 72px;
+  padding: 0.5rem;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.settings-nav-btn {
+  width: 100%;
+  text-align: left;
+  padding: 0.5rem 0.7rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.settings-nav-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.settings-nav-btn.active {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-deep);
+  color: var(--cyan-bright);
+}
+
+.settings-mobile-trigger {
+  display: none;
+}
+
+@media (max-width: 680px) {
+  .settings-layout {
+    grid-template-columns: 1fr;
+  }
+  .settings-sidebar {
+    display: none;
+  }
+  .settings-mobile-trigger {
+    display: inline-flex;
+  }
+}
+
+/* Slightly smaller move-label corner badges */
+.square-corner-badge {
+  transform: translate(-50%, -20%) scale(0.84);
+}
 @media (max-width: 520px) {
   .header-inner {
     flex-direction: column;

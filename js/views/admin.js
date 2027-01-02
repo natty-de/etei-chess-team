@@ -152,6 +152,12 @@ export function renderAdmin(container, { profile }) {
       },
     });
 
+    const onPwKey = (e) => {
+      if (e.key === "Enter") { e.preventDefault(); submit.click(); }
+    };
+    pwInput.addEventListener("keydown", onPwKey);
+    confirmInput.addEventListener("keydown", onPwKey);
+
     showModal({
       title: `Set password: ${player.display_name}`,
       message: `Username: @${player.username}`,
@@ -205,6 +211,9 @@ export function renderAdmin(container, { profile }) {
 
     confirmInput.addEventListener("input", () => {
       delBtn.disabled = confirmInput.value.trim().toLowerCase() !== player.username.toLowerCase();
+    });
+    confirmInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !delBtn.disabled) { e.preventDefault(); delBtn.click(); }
     });
 
     showModal({
@@ -952,8 +961,24 @@ export function renderAdmin(container, { profile }) {
         );
       }
     }
-    whiteSelect.addEventListener("change", syncCreateResultButtons);
-    blackSelect.addEventListener("change", syncCreateResultButtons);
+    function syncPlayerDropdowns(changed) {
+      const wVal = whiteSelect.value;
+      const bVal = blackSelect.value;
+      for (const opt of whiteSelect.options) opt.hidden = opt.value === bVal;
+      for (const opt of blackSelect.options) opt.hidden = opt.value === wVal;
+      if (changed === "w" && whiteSelect.value === blackSelect.value) {
+        const alt = activePlayers.find((p) => p.id !== whiteSelect.value);
+        if (alt) blackSelect.value = alt.id;
+      } else if (changed === "b" && whiteSelect.value === blackSelect.value) {
+        const alt = activePlayers.find((p) => p.id !== blackSelect.value);
+        if (alt) whiteSelect.value = alt.id;
+      }
+      for (const opt of whiteSelect.options) opt.hidden = opt.value === blackSelect.value;
+      for (const opt of blackSelect.options) opt.hidden = opt.value === whiteSelect.value;
+    }
+    whiteSelect.addEventListener("change", () => { syncPlayerDropdowns("w"); syncCreateResultButtons(); });
+    blackSelect.addEventListener("change", () => { syncPlayerDropdowns("b"); syncCreateResultButtons(); });
+    syncPlayerDropdowns();
     syncCreateResultButtons();
     const dateInput = el("input", {
       type: "date",

@@ -132,7 +132,8 @@ Deno.serve(async (req: Request) => {
         if (!peer.active) return errorResponse("This player is no longer active.", 409);
 
         const [low, high] = canonicalPair(userId, peerId);
-        let { data: conv } = await admin
+        // Lazy DM creation: do NOT insert a chat_conversations row until a message is actually sent!
+        const { data: conv } = await admin
           .from("chat_conversations")
           .select("id, kind, user_low, user_high")
           .eq("kind", "dm")
@@ -140,54 +141,125 @@ Deno.serve(async (req: Request) => {
           .eq("user_high", high)
           .maybeSingle<ConvRow>();
 
-        if (!conv) {
-          const { data: created, error: createErr } = await admin
-            .from("chat_conversations")
-            .insert({ kind: "dm", user_low: low, user_high: high })
-            .select("id, kind, user_low, user_high")
-            .single<ConvRow>();
-
-          if (createErr) {
-            // Handle concurrent open_dm race
-            const { data: retry } = await admin
-              .from("chat_conversations")
-              .select("id, kind, user_low, user_high")
-              .eq("kind", "dm")
-              .eq("user_low", low)
-              .eq("user_high", high)
-              .maybeSingle<ConvRow>();
-            if (!retry) return errorResponse("Could not open conversation.", 500);
-            conv = retry;
-          } else {
-            conv = created;
-          }
-        }
-
         const blocks = await isBlockedEitherWay(userId, peerId);
         return jsonResponse({
-          conversation: conv,
+          conversation: conv ?? null,
           peer: { id: peer.id, display_name: peer.display_name, active: peer.active },
           blocked_by_me: blocks.byA,
           blocked_by_peer: blocks.byB,
         });
       }
 
-      case "send": {
-        const convId = typeof body.conversation_id === "string" ? body.conversation_id.trim() : "";
-        const rawText = typeof body.body === "string" ? body.body : "";
-        const text = rawText.trim();
-
-        if (!UUID_RE.test(convId)) return errorResponse("Invalid conversation ID.");
-        if (!text) return errorResponse("Message cannot be empty.");
-        if (charLength(text) > MAX_MESSAGE_LEN) {
-          return errorResponse(`Message must be ${MAX_MESSAGE_LEN} characters or fewer.`);
+      case "delete_chat_for_me": {
+        let convId = typeof body.conversation_id === "string" ? body.conversation_id.trim() : "";
+        const peerId = typeof body.peer_id === "string" ? body.peer_id.trim() : "";
+        if (!UUID_RE.test(convId) && UUID_RE.test(peerId)) {
+          const [low, high] = canonicalPair(userId, peerId);
+          const { data: dm } = await admin
+            .from("chat_conversations")
+            .select("id")
+            .eq("kind", "dm")
+            .eq("user_low", low)
+            .eq("user_high", high)
+            .maybeSingle();
+          convId = dm?.id || "";
         }
+        if (!UUID_RE.test(convId)) return jsonResponse({ cleared: true });
 
         const { data: conv } = await admin
           .from("chat_conversations")
           .select("id, kind, user_low, user_high")
           .eq("id", convId)
           .maybeSingle<ConvRow>();
+        if (!conv || !isMemberOf(conv, userId)) return errorResponse("Conversation not found.", 404);
+
+        const { data: lastMsg } = await admin
+          .from("chat_messages")
+          .select("id")
+          .eq("conversation_id", conv.id)
+          .order("id", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        const clearId = Number(lastMsg?.id ?? 0);
+
+        const { data: existingRead } = await admin
+          .from("chat_reads")
+          .select("last_read_message_id, cleared_before_id")
+          .eq("conversation_id", conv.id)
+          .eq("user_id", userId)
+          .maybeSingle();
+
+        const nextClear = Math.max(Number(existingRead?.cleared_before_id ?? 0), clearId);
+        const nextRead = Math.max(Number(existingRead?.last_read_message_id ?? 0), nextClear);
+
+        const { error: upErr } = await admin
+          .from("chat_reads")
+          .upsert(
+            {
+              conversation_id: conv.id,
+              user_id: userId,
+              last_read_message_id: nextRead,
+              cleared_before_id: nextClear,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "conversation_id,user_id" },
+          );
+        if (upErr) return errorResponse("Could not delete chat.", 500);
+        return jsonResponse({ cleared: true, conversation_id: conv.id, cleared_before_id: nextClear });
+      }
+
+      case "send": {
+        let convId = typeof body.conversation_id === "string" ? body.conversation_id.trim() : "";
+        const peerIdForLazyDm = typeof body.peer_id === "string" ? body.peer_id.trim() : "";
+        const rawText = typeof body.body === "string" ? body.body : "";
+        const text = rawText.trim();
+
+        if (!text) return errorResponse("Message cannot be empty.");
+        if (charLength(text) > MAX_MESSAGE_LEN) {
+          return errorResponse(`Message must be ${MAX_MESSAGE_LEN} characters or fewer.`);
+        }
+
+        let conv: ConvRow | null = null;
+        if (!UUID_RE.test(convId) && UUID_RE.test(peerIdForLazyDm)) {
+          if (peerIdForLazyDm === userId) return errorResponse("You cannot message yourself.");
+          const { data: peer } = await admin
+            .from("profiles")
+            .select("id, active")
+            .eq("id", peerIdForLazyDm)
+            .maybeSingle();
+          if (!peer || !peer.active) return errorResponse("This player is no longer active.", 409);
+          const blocks = await isBlockedEitherWay(userId, peerIdForLazyDm);
+          if (blocks.byA) return errorResponse("Unblock this user to send a message.", 403);
+          if (blocks.byB) return errorResponse("You cannot send private messages to this user.", 403);
+          const [low, high] = canonicalPair(userId, peerIdForLazyDm);
+          const { data: existingDm } = await admin
+            .from("chat_conversations")
+            .select("id, kind, user_low, user_high")
+            .eq("kind", "dm")
+            .eq("user_low", low)
+            .eq("user_high", high)
+            .maybeSingle<ConvRow>();
+          if (existingDm) {
+            conv = existingDm;
+          } else {
+            const { data: created, error: createErr } = await admin
+              .from("chat_conversations")
+              .insert({ kind: "dm", user_low: low, user_high: high })
+              .select("id, kind, user_low, user_high")
+              .single<ConvRow>();
+            if (createErr || !created) return errorResponse("Could not start conversation.", 500);
+            conv = created;
+          }
+          convId = conv.id;
+        } else {
+          if (!UUID_RE.test(convId)) return errorResponse("Invalid conversation ID.");
+          const { data: found } = await admin
+            .from("chat_conversations")
+            .select("id, kind, user_low, user_high")
+            .eq("id", convId)
+            .maybeSingle<ConvRow>();
+          conv = found;
+        }
 
         if (!conv || !isMemberOf(conv, userId)) {
           return errorResponse("Conversation not found.", 404);

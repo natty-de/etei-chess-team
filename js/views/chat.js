@@ -262,6 +262,9 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
     confirmInput.addEventListener("input", () => {
       goBtn.disabled = confirmInput.value.trim() !== "RESET TEAM CHAT";
     });
+    confirmInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !goBtn.disabled) { e.preventDefault(); goBtn.click(); }
+    });
     showModal({
       title: "Reset team chat?",
       message: "This permanently deletes ALL messages in the Team room for everyone. Private chats are NOT affected.",
@@ -354,6 +357,29 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
           href: `#/player/${encodeURIComponent(activeConv.peer_id)}`,
           class: "btn btn-sm btn-ghost",
           text: "Profile",
+        }),
+      );
+      rightItems.push(
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: "Delete chat",
+          onClick: async () => {
+            const ok = await confirmDialog({
+              title: "Delete chat for you?",
+              message: "This clears the chat for you only. The other player keeps their copy.",
+              confirmLabel: "Delete for me",
+              danger: true,
+            });
+            if (!ok) return;
+            try {
+              await chatAction({ action: "delete_chat_for_me", conversation_id: activeConv.id, peer_id: activeConv.peer_id });
+              messages = [];
+              window.location.hash = "#/chat";
+            } catch (err) {
+              roomErrSlot.appendChild(alertBox(err.message || "Could not delete chat.", "error"));
+            }
+          },
         }),
       );
       rightItems.push(
@@ -648,13 +674,16 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
           sending = true;
           sendBtn.disabled = true;
           try {
-            const res = await chatAction({
-              action: "send",
-              conversation_id: activeConv.id,
-              body: text,
-            });
+            const payload = activeConv.id
+              ? { action: "send", conversation_id: activeConv.id, body: text }
+              : { action: "send", peer_id: activeConv.peer_id, body: text };
+            const res = await chatAction(payload);
             input.value = "";
             updateCounter();
+            if (res?.message?.conversation_id && !activeConv.id) {
+              activeConv.id = res.message.conversation_id;
+              if (chatNotifier) chatNotifier.setActiveConversation(activeConv.id);
+            }
             if (res?.message && !messages.some((x) => x.id === res.message.id)) {
               messages.push(res.message);
               renderMessages({ scrollToBottom: true });
@@ -730,7 +759,7 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
       } else {
         const res = await chatAction({ action: "open_dm", peer_id: peerId });
         activeConv = {
-          id: res.conversation.id,
+          id: res.conversation?.id || null, // null when no message has been sent yet!
           kind: "dm",
           peer_id: res.peer.id,
           peer_name: res.peer.display_name,
@@ -744,10 +773,15 @@ export function renderChat(container, { profile, presence, chatNotifier, mode = 
       renderRoomHeader();
       renderComposer();
 
-      const recent = await fetchConversationMessages(activeConv.id, null, PAGE_SIZE);
-      if (disposed) return;
-      hasOlder = recent.length >= PAGE_SIZE;
-      messages = recent.slice().reverse();
+      if (activeConv.id) {
+        const recent = await fetchConversationMessages(activeConv.id, null, PAGE_SIZE);
+        if (disposed) return;
+        hasOlder = recent.length >= PAGE_SIZE;
+        messages = recent.slice().reverse();
+      } else {
+        hasOlder = false;
+        messages = [];
+      }
       renderMessages({ scrollToBottom: true });
       markCurrentRead();
 

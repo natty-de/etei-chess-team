@@ -149,6 +149,33 @@ export function createHelpWidget({ getProfile }) {
     }
   } catch {}
 
+  function positionPanelNearFab() {
+    if (!open) return;
+    const fabRect = fab.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pw = Math.min(vw - MARGIN * 2, 330);
+    panel.style.position = "fixed";
+    panel.style.width = `${pw}px`;
+    const spaceAbove = fabRect.top - MARGIN * 2;
+    const spaceBelow = vh - fabRect.bottom - MARGIN * 2;
+    const openBelow = spaceAbove < 260 && spaceBelow > spaceAbove;
+    const availH = Math.max(180, Math.min(460, openBelow ? spaceBelow : spaceAbove));
+    panel.style.maxHeight = `${availH}px`;
+    const left = Math.max(MARGIN, Math.min(vw - pw - MARGIN, fabRect.right - pw));
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.right = "auto";
+    if (openBelow) {
+      const top = Math.min(vh - availH - MARGIN, Math.round(fabRect.bottom + 8));
+      panel.style.top = `${Math.max(MARGIN, top)}px`;
+      panel.style.bottom = "auto";
+    } else {
+      const bottom = Math.min(vh - availH - MARGIN, Math.round(vh - fabRect.top + 8));
+      panel.style.bottom = `${Math.max(MARGIN, bottom)}px`;
+      panel.style.top = "auto";
+    }
+  }
+
   function clampAndApplyPosition() {
     const fabW = fab.offsetWidth || 44;
     const fabH = fab.offsetHeight || 44;
@@ -158,6 +185,7 @@ export function createHelpWidget({ getProfile }) {
       root.style.right = "";
       root.style.bottom = "";
       root.classList.remove("align-left");
+      positionPanelNearFab();
       return;
     }
     const right = Math.max(MARGIN, Math.min(maxRight, Math.round(savedPos.right)));
@@ -166,6 +194,7 @@ export function createHelpWidget({ getProfile }) {
     root.style.right = `${right}px`;
     root.style.bottom = `${bottom}px`;
     root.classList.toggle("align-left", right > window.innerWidth / 2);
+    positionPanelNearFab();
   }
 
   let dragState = null;
@@ -663,6 +692,7 @@ export function createHelpWidget({ getProfile }) {
     document.addEventListener("keydown", onKey);
     renderTabs();
     renderBody();
+    requestAnimationFrame(positionPanelNearFab);
   }
 
   function close() {

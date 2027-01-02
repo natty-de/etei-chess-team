@@ -340,6 +340,13 @@ export function renderAnalysis(container, { profile, gameId = null, initialFen =
         onClick: () => loadFromText(pasteInput.value),
       });
 
+      pasteInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey || !pasteInput.value.includes("\n"))) {
+          e.preventDefault();
+          loadBtn.click();
+        }
+      });
+
       showModal({
         title: "Load FEN or PGN",
         bodyNode: el(

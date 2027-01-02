@@ -2,7 +2,7 @@ import { createVisitorNotice, initActivityTracker, logActivityEvent } from "./ac
 import { createChallengeNotifier } from "./challenge-notifier.js";
 import { createChatNotifier } from "./chat-notifier.js";
 import { CONFIG, isConfigured } from "./config.js";
-import { clear, el } from "./dom.js";
+import { alertBox, clear, closeModal, el, loadingState, showModal } from "./dom.js";
 import { createNavIcon } from "./icons.js";
 import { createHelpWidget } from "./help-widget.js";
 import { createBrandMark } from "./pieces.js";
@@ -156,18 +156,16 @@ function openDrawer() {
           }),
         ),
       ),
-      el(
-        "a",
-        { href: "#/profile", class: "drawer-link", onClick: closeDrawer },
-        createNavIcon("profile", 19),
-        el("span", { text: "Profile" }),
-      ),
-      el(
-        "a",
-        { href: "#/settings", class: "drawer-link", onClick: closeDrawer },
-        createNavIcon("settings", 19),
-        el("span", { text: "Settings" }),
-      ),
+      el("a", { href: "#/profile", class: "drawer-link", onClick: closeDrawer }, createNavIcon("profile", 19), el("span", { text: "Profile" })),
+      el("a", { href: "#/my-coach", class: "drawer-link", onClick: closeDrawer }, createNavIcon("coach", 19), el("span", { text: "My Coach" })),
+      el("a", { href: "#/computer", class: "drawer-link", onClick: closeDrawer }, createNavIcon("computer", 19), el("span", { text: "Vs Computer" })),
+      currentProfile.role === "player"
+        ? el("a", { href: "#/play-coach", class: "drawer-link", onClick: closeDrawer }, createNavIcon("coach", 19), el("span", { text: "Play Coach" }))
+        : null,
+      currentProfile.role === "admin"
+        ? el("a", { href: "#/admin", class: "drawer-link", onClick: closeDrawer }, createNavIcon("admin", 19), el("span", { text: "Admin" }))
+        : null,
+      el("a", { href: "#/settings", class: "drawer-link", onClick: closeDrawer }, createNavIcon("settings", 19), el("span", { text: "Settings" })),
       el("div", { class: "divider" }),
       el(
         "button",
@@ -196,20 +194,10 @@ function openDrawer() {
         "div",
         { class: "drawer-user" },
         el("div", { class: "drawer-user-name", text: "Visitor" }),
-        el("div", { class: "small dim", text: "Log in to play or sync your theme." }),
       ),
-      el(
-        "a",
-        { href: "#/settings", class: "drawer-link", onClick: closeDrawer },
-        createNavIcon("settings", 19),
-        el("span", { text: "Settings" }),
-      ),
-      el(
-        "a",
-        { href: "#/login", class: "drawer-link drawer-primary", onClick: closeDrawer },
-        createNavIcon("login", 19),
-        el("span", { text: "Log in" }),
-      ),
+      el("a", { href: "#/computer", class: "drawer-link", onClick: closeDrawer }, createNavIcon("computer", 19), el("span", { text: "Vs Computer" })),
+      el("a", { href: "#/settings", class: "drawer-link", onClick: closeDrawer }, createNavIcon("settings", 19), el("span", { text: "Settings" })),
+      el("a", { href: "#/login", class: "drawer-link drawer-primary", onClick: closeDrawer }, createNavIcon("login", 19), el("span", { text: "Log in" })),
     );
   }
 
@@ -273,31 +261,51 @@ function navIconLink(routeName, href, iconName, label, isActive, showPulse = fal
   );
 }
 
+function openPlayPicker() {
+  const choices = [];
+  if (currentProfile?.role === "player") {
+    choices.push(
+      el("a", { href: "#/play", class: "btn btn-primary btn-block", text: "Play vs player (Online / On board)", onClick: () => closeModal(null) }),
+      el("a", { href: "#/play-coach", class: "btn btn-block", text: "Play Coach", onClick: () => closeModal(null) }),
+    );
+  }
+  choices.push(
+    el("a", { href: "#/computer", class: "btn btn-block", text: "Vs Computer", onClick: () => closeModal(null) }),
+  );
+  showModal({
+    title: "Play",
+    bodyNode: el("div", { class: "stack-sm", style: "margin-top: 0.6rem;" }, ...choices),
+    buttons: [{ label: "Close", value: null, class: "btn btn-ghost" }],
+  });
+}
+
 function renderHeader(route) {
   clear(headerEl);
   document.title = CONFIG.TEAM_NAME;
 
+  const isPlayActive = route.name === "play" || route.name === "game" || route.name === "computer" || route.name === "play-coach" || route.name === "computer-review";
+  const playBtn = el(
+    "button",
+    {
+      type: "button",
+      class: `icon-nav-link${isPlayActive ? " active" : ""}`,
+      "aria-label": hasPendingChallenge ? "Play (pending challenge)" : "Play",
+      title: "Play",
+      onClick: openPlayPicker,
+    },
+    createNavIcon("play", 20),
+    hasPendingChallenge ? el("span", { class: "nav-pulse-dot", "aria-hidden": "true" }) : null,
+  );
+
+  // Un-crowded primary top icons; secondary items live in the Account menu drawer.
   const navItems = [
     navIconLink("home", "#/", "home", "Home", route.name === "home"),
     navIconLink("players", "#/players", "players", "Players", route.name === "players" || route.name === "player"),
+    playBtn,
   ];
-
-  if (currentProfile?.role === "player") {
-    navItems.push(
-      navIconLink(
-        "play",
-        "#/play",
-        "play",
-        "Play",
-        route.name === "play" || route.name === "game",
-        hasPendingChallenge,
-      ),
-    );
-  }
 
   if (currentProfile?.active) {
     navItems.push(
-      navIconLink("my-coach", "#/my-coach", "coach", "My Coach", route.name === "my-coach"),
       navIconLink(
         "chat",
         "#/chat",
@@ -312,13 +320,6 @@ function renderHeader(route) {
 
   navItems.push(
     navIconLink(
-      "computer",
-      "#/computer",
-      "computer",
-      "Play vs computer",
-      route.name === "computer" || route.name === "play-coach" || route.name === "computer-review",
-    ),
-    navIconLink(
       "analysis",
       "#/analysis",
       "analysis",
@@ -327,17 +328,13 @@ function renderHeader(route) {
     ),
   );
 
-  if (currentProfile?.role === "admin") {
-    navItems.push(navIconLink("admin", "#/admin", "admin", "Admin", route.name === "admin"));
-  }
-
   const profileBtn = el(
     "button",
     {
       type: "button",
-      class: `icon-nav-link profile-trigger${route.name === "profile" || route.name === "settings" ? " active" : ""}`,
-      "aria-label": currentProfile ? "Account menu" : "Settings and log in",
-      title: currentProfile ? "Account menu" : "Settings and log in",
+      class: `icon-nav-link profile-trigger${route.name === "profile" || route.name === "settings" || route.name === "admin" || route.name === "my-coach" ? " active" : ""}`,
+      "aria-label": currentProfile ? "Account menu" : "Account & settings",
+      title: currentProfile ? "Account menu" : "Account & settings",
       onClick: openDrawer,
     },
     createNavIcon("profile", 20),
@@ -523,23 +520,47 @@ function renderRoute() {
   }
 }
 
+function withTimeout(promise, ms, label = "Request") {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out`)), ms)),
+  ]);
+}
+
 async function init() {
+  // Always render header + loading state immediately so refresh never shows only Credits & Licenses!
+  renderHeader(parseRoute());
+  clear(appEl);
+  appEl.appendChild(loadingState("Loading..."));
+
   if (isConfigured()) {
     try {
-      currentProfile = await fetchMyProfile();
+      currentProfile = await withTimeout(fetchMyProfile(), 10000, "Session check");
       if (currentProfile && !currentProfile.active) {
         await signOut();
         currentProfile = null;
         helpWidget.syncAccount(null);
       } else if (currentProfile) {
         helpWidget.syncAccount(currentProfile);
-        await syncAccountPreferences();
+        // Do not block first paint on preference sync
+        syncAccountPreferences().catch(() => {});
         presence.start(currentProfile);
         challengeNotifier.start(currentProfile);
         chatNotifier.start(currentProfile);
       }
     } catch {
       currentProfile = null;
+      clear(appEl);
+      appEl.appendChild(
+        el(
+          "div",
+          { class: "card stack-sm", style: "max-width: 420px; margin: 1rem auto;" },
+          alertBox("Connection is slow or unavailable.", "warn"),
+          el("button", { type: "button", class: "btn btn-primary", text: "Retry", onClick: () => init() }),
+        ),
+      );
+      window.addEventListener("hashchange", renderRoute);
+      return;
     }
 
     const sb = getSupabase();

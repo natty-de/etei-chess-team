@@ -870,7 +870,7 @@ export function renderGame(container, gameId, { profile }) {
             ? "Your turn — clock starts after White's first move."
             : "Your turn — drag or tap to move.";
       } else {
-        statusText = chess.inCheck() ? "Opponent's turn (in check)." : "Waiting for opponent's move...";
+        statusText = chess.inCheck() ? "Check" : "";
       }
     } else {
       statusText = isChallenger

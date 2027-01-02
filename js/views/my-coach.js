@@ -634,6 +634,9 @@ export function renderMyCoach(container, { profile }) {
                     }
                   },
                 });
+                inp.addEventListener("keydown", (e) => {
+                  if (e.key === "Enter") { e.preventDefault(); saveBtn.click(); }
+                });
                 showModal({
                   title: "Rename coach chat",
                   bodyNode: el("div", {}, inp, saveBtn),

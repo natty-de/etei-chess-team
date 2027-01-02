@@ -1,6 +1,7 @@
 import {
   alertBox,
   clear,
+  confirmDialog,
   el,
   emptyState,
   formatDate,
@@ -11,8 +12,8 @@ import {
   loadingState,
 } from "../dom.js";
 import { buildAllGamesPgn, buildPlayerCsv, downloadFile } from "../export.js";
-import { createOutcomeIcon } from "../icons.js";
-import { fetchPlayerPageData, fetchProfilesByIds } from "../supabase.js";
+import { createNavIcon, createOutcomeIcon } from "../icons.js";
+import { chatAction, fetchPlayerPageData, fetchProfilesByIds } from "../supabase.js";
 
 function safeSlug(name) {
   return String(name || "player")
@@ -69,6 +70,89 @@ export async function renderPlayer(container, playerId, { profile: viewerProfile
       );
     }
 
+    function openProfileActionsDrawer() {
+      const dRoot = document.getElementById("drawer-root") || document.body;
+      clear(dRoot);
+      const closePanel = () => {
+        document.removeEventListener("keydown", onEsc);
+        clear(dRoot);
+      };
+      const onEsc = (e) => { if (e.key === "Escape") closePanel(); };
+
+      const items = [];
+      if (isMember && !isSelf && profile.active) {
+        if (viewerProfile.role === "player") {
+          items.push(el("a", { href: `#/play?challenge=${encodeURIComponent(profile.id)}`, class: "drawer-link drawer-primary", onClick: closePanel, text: "Challenge" }));
+        }
+        items.push(el("a", { href: `#/chat/dm/${encodeURIComponent(profile.id)}`, class: "drawer-link", onClick: closePanel, text: "Message" }));
+        items.push(el("button", {
+          type: "button",
+          class: "drawer-link",
+          text: "Delete chat (for me)",
+          onClick: async () => {
+            closePanel();
+            const ok = await confirmDialog({ title: "Delete chat for you?", message: "Clears messages for you only.", confirmLabel: "Delete for me", danger: true });
+            if (!ok) return;
+            await chatAction({ action: "delete_chat_for_me", peer_id: profile.id }).catch(() => {});
+          },
+        }));
+        items.push(el("button", {
+          type: "button",
+          class: "drawer-link drawer-logout",
+          text: "Block player",
+          onClick: async () => {
+            closePanel();
+            const ok = await confirmDialog({ title: `Block ${profile.display_name}?`, message: "Stops private messages both ways.", confirmLabel: "Block", danger: true });
+            if (!ok) return;
+            await chatAction({ action: "block", peer_id: profile.id }).catch(() => {});
+          },
+        }));
+      }
+      if (games.length > 0) {
+        if (items.length) items.push(el("div", { class: "divider" }));
+        items.push(el("button", {
+          type: "button",
+          class: "drawer-link",
+          text: "Download games (.pgn)",
+          onClick: () => {
+            closePanel();
+            downloadFile(`${safeSlug(profile.display_name)}-games.pgn`, buildAllGamesPgn(games, profiles), "application/x-chess-pgn");
+          },
+        }));
+        items.push(el("button", {
+          type: "button",
+          class: "drawer-link",
+          text: "Download games (.csv)",
+          onClick: () => {
+            closePanel();
+            downloadFile(`${safeSlug(profile.display_name)}-games.csv`, buildPlayerCsv(games, profiles), "text/csv;charset=utf-8");
+          },
+        }));
+      }
+
+      const panel = el(
+        "aside",
+        { class: "drawer-panel", role: "dialog", "aria-label": `${profile.display_name} actions` },
+        el("div", { class: "row-between", style: "margin-bottom: 0.6rem;" }, el("strong", { text: profile.display_name }), el("button", { type: "button", class: "icon-btn", "aria-label": "Close", onClick: closePanel }, createNavIcon("close", 18))),
+        el("div", { class: "stack-sm" }, ...items),
+      );
+      const backdrop = el("div", { class: "drawer-backdrop", onClick: (e) => { if (e.target === backdrop) closePanel(); } }, panel);
+      document.addEventListener("keydown", onEsc);
+      dRoot.appendChild(backdrop);
+    }
+
+    const menuBtn = (actionButtons.length || games.length > 0)
+      ? el("button", {
+        type: "button",
+        class: "icon-btn",
+        "aria-label": "Profile actions",
+        title: "Actions",
+        text: "☰",
+        style: "font-size: 1.1rem;",
+        onClick: openProfileActionsDrawer,
+      })
+      : null;
+
     clear(container);
     const root = el("div", { class: "stack" });
 
@@ -93,7 +177,7 @@ export async function renderPlayer(container, playerId, { profile: viewerProfile
             el("h1", { text: profile.display_name }),
             !profile.active ? el("span", { class: "badge", text: "Inactive" }) : null,
           ),
-          actionButtons.length ? el("div", { class: "row" }, ...actionButtons) : null,
+          menuBtn,
         ),
         profile.bio
           ? el("p", { style: "margin: 0.2rem 0 0; white-space: pre-wrap;", text: profile.bio })
