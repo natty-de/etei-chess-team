@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <title>Privacy Policy — Forge Chess</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23070b0f'/%3E%3Cpath d='M16 5a3 3 0 1 1 0 6 3 3 0 0 1 0-6Zm-5 9h10l-1 4 3 7v2H9v-2l3-7-1-4Z' fill='%2322d3ee'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="./css/fonts.css" />
+    <link rel="stylesheet" href="./css/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container" style="display:flex;align-items:center;justify-content:space-between;padding:0.75rem 1rem;">
+        <a href="./" style="color:var(--cyan);font-weight:700;text-decoration:none;">Forge Chess</a>
+        <a href="./" class="btn btn-sm btn-ghost">Back to app</a>
+      </div>
+    </header>
+
+    <main class="container" style="padding:1.25rem 1rem 2.5rem;">
+      <article class="card stack">
+        <div>
+          <h1 style="margin:0 0 0.25rem;">Privacy Policy</h1>
+          <p class="muted small" style="margin:0;">Forge Chess / ETEI chess team (chess.alboup.com) &middot; Updated January 2, 2027</p>
+        </div>
+
+        <section class="stack-sm">
+          <h2>What we collect</h2>
+          <ul style="margin:0;padding-left:1.25rem;display:grid;gap:0.4rem;">
+            <li><strong>Account &amp; profile:</strong> Display name, username, account or recovery email, optional bio, role, rating, and saved preferences. Passwords are handled and hashed by Supabase Auth. If you sign in with Google, Facebook, or Microsoft, we receive your basic name and email from that provider.</li>
+            <li><strong>Games, analysis &amp; coaching:</strong> Games, moves/PGN, results, clocks, game invites, cached analysis, Coach chats, habit/weakness notes, and any public Chess.com games you choose to import by username.</li>
+            <li><strong>Social, chat &amp; reports:</strong> Friend requests/friendships, online presence, team and direct messages (for team members), user reports, and help/bug reports sent through BIT.</li>
+            <li><strong>Optional Gemini API key:</strong> If you add your own Google Gemini API key, it is validated with Google, encrypted (AES-GCM) before storage, and never shown back to you in full (only the last 4 characters are kept as a hint).</li>
+            <li><strong>Basic activity logs:</strong> Visits, page views (without query strings or tokens), clicks, game start/end, logins, device type, browser type, and screen size. IP addresses are used only as salted SHA-256 hashes for rate limiting and are not stored in plain text in activity logs.</li>
+            <li><strong>Browser storage:</strong> Theme, board/sound settings, computer level, coach mute state, BIT button position, notice dismissal, and a per-tab visit flag.</li>
+          </ul>
+        </section>
+
+        <section class="stack-sm">
+          <h2>Who it is shared with</h2>
+          <p style="margin:0;">We do not sell your personal data. Data is shared only with the services needed to run the site:</p>
+          <ul style="margin:0;padding-left:1.25rem;display:grid;gap:0.4rem;">
+            <li><strong>GitHub Pages:</strong> Hosts the static site files.</li>
+            <li><strong>Supabase (eu-west-1):</strong> Handles authentication, database storage, real-time updates, and server functions.</li>
+            <li><strong>Gmail SMTP:</strong> Sends verification and password recovery emails.</li>
+            <li><strong>Google Gemini API &amp; Groq API:</strong> Processes AI coach, deep review, and BIT help assistant prompts when you use those features, and validates your Gemini key if you supply one.</li>
+            <li><strong>Google, Facebook, or Microsoft:</strong> Only if you choose to sign in with one of those providers.</li>
+            <li><strong>Chess.com public API:</strong> Only when you enter a Chess.com username to import public games.</li>
+            <li><strong>CDNs (cdn.jsdelivr.net, esm.sh):</strong> Serve open-source JavaScript libraries used by the app.</li>
+            <li><strong>Other players:</strong> Your display name, rating, and game moves/results may be visible to opponents or friends. ETEI team standings and team chat are visible only to team members and admins.</li>
+          </ul>
+        </section>
+
+        <section class="stack-sm">
+          <h2>Retention &amp; your choices</h2>
+          <p style="margin:0;">Activity logs are automatically deleted after 90 days. You can change preferences, remove a saved Gemini API key at any time, or request deletion of your account and data by contacting us.</p>
+        </section>
+
+        <section class="stack-sm">
+          <h2>Contact</h2>
+          <p style="margin:0;">Questions or deletion requests: <a href="mailto:bubbleforges@gmail.com">bubbleforges@gmail.com</a></p>
+        </section>
+      </article>
+    </main>
+
+    <footer class="site-footer">
+      <a href="./#/credits">Credits &amp; Licenses</a>
+      &middot;
+      <a href="./privacy.html">Privacy</a>
+    </footer>
+  </body>
+</html>
