@@ -91,10 +91,11 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
 
   let disposed = false;
   let engine = null;
-  let evalEngine = null;
   let evalRunId = 0;
   let lastEvalRes = null;
   let lastEvalFen = "";
+  let engineError = "";
+  let engineLoading = false;
   let opts = getStoredGameOptions("engine");
   let playShell = null;
   let chess = new Chess();
@@ -150,10 +151,6 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
     if (engine) {
       engine.dispose();
       engine = null;
-    }
-    if (evalEngine) {
-      evalEngine.dispose();
-      evalEngine = null;
     }
     disposePlayShell();
   }
@@ -254,10 +251,13 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
 
   async function maybeComputerMove() {
     if (disposed || gameOver || chess.turn() === humanColor) return;
+    evalRunId++; // Cancel any in-flight optional eval sharing the single Worker
+    engineError = "";
     thinking = true;
+    const sf = ensureEngine();
+    engineLoading = !sf.isReady();
     syncPlaying();
     try {
-      const sf = ensureEngine();
       const cfg = ratingToConfig(rating);
       const fenNow = chess.fen();
       const res = await sf.analyze(fenNow, {
@@ -283,10 +283,21 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
             else playSound("move");
           }
         }
+      } else {
+        engineError = "Engine did not return a move — tap Retry.";
       }
-    } catch {
-      if (!disposed) endText = "Engine error — please try Undo or New game.";
+    } catch (err) {
+      console.error("Computer move failed:", err);
+      if (!disposed) {
+        engineError = `Engine error: ${err?.message || "Could not load Stockfish."} Tap Retry.`;
+        // Reset dead Worker so Retry starts cleanly
+        if (engine) {
+          engine.dispose();
+          engine = null;
+        }
+      }
     } finally {
+      engineLoading = false;
       thinking = false;
       if (!disposed) syncPlaying();
     }
@@ -299,6 +310,8 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
     endReason = "";
     endText = "";
     thinking = false;
+    engineLoading = false;
+    engineError = "";
     replayPly = null;
     lastOpeningSpoken = "";
     prevHumanScore = 50;
@@ -451,10 +464,21 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
       text: "Undo",
       onClick: () => {
         if (thinking || gameOver || chess.history().length === 0) return;
+        engineError = "";
         chess.undo();
         if (chess.turn() !== humanColor && chess.history().length > 0) chess.undo();
         replayPly = null;
         syncPlaying();
+      },
+    });
+    const retryBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-primary",
+      hidden: true,
+      text: "Retry",
+      onClick: () => {
+        if (thinking || gameOver || chess.turn() === humanColor) return;
+        maybeComputerMove();
       },
     });
     const resignBtn = el("button", {
@@ -551,7 +575,7 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
       profile,
       onChange: (next) => {
         opts = next;
-        if (!opts.engine && evalEngine) evalEngine.stop();
+        if (!opts.engine && engine && !thinking) engine.stop();
         syncPlaying();
         if ((opts.engine && (opts.evalBar || opts.bestMoveArrow)) || isCoachMode) runOptionalEval();
       },
@@ -601,7 +625,7 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
         coach?.element || null,
         el("div", { class: "row-between" }, ratingBadge, el("div", { class: "row" }, flipBtn, optionsMenu.element)),
         statusEl,
-        el("div", { class: "row" }, undoBtn, resignBtn, newGameBtn, reviewBtn),
+        el("div", { class: "row" }, retryBtn, undoBtn, resignBtn, newGameBtn, reviewBtn),
         el("div", { class: "divider" }),
         replay.element,
         counterEl,
@@ -642,6 +666,7 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
       botNameEl,
       botCapSlot,
       statusEl,
+      retryBtn,
       undoBtn,
       resignBtn,
       reviewBtn,
@@ -666,10 +691,10 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
       return;
     }
     const runId = ++evalRunId;
-    if (!evalEngine) evalEngine = createStockfish();
+    const sf = ensureEngine();
     try {
-      const res = await evalEngine.analyze(snap.fen, { depth: 10 });
-      if (disposed || runId !== evalRunId || !res || !playShell) return;
+      const res = await sf.analyze(snap.fen, { depth: 10 });
+      if (disposed || thinking || runId !== evalRunId || !res || !playShell) return;
       lastEvalFen = snap.fen;
       lastEvalRes = res;
       if (opts.engine) {
@@ -693,8 +718,15 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
           prevHumanScore = curHumanWin;
         }
       }
-    } catch {
-      // ignore cancelled eval
+    } catch (err) {
+      if (disposed || runId !== evalRunId || err?.message === "Engine closed") return;
+      console.error("Optional eval failed:", err);
+      engineError = `Engine error: ${err?.message || "Could not load Stockfish."}`;
+      if (engine) {
+        engine.dispose();
+        engine = null;
+      }
+      if (playShell) syncPlaying();
     }
   }
 
@@ -744,7 +776,7 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
       },
     });
 
-    if (((opts.engine && (opts.evalBar || opts.bestMoveArrow)) || isCoachMode) && !thinking && snap.fen !== lastEvalFen) {
+    if (!engineError && ((opts.engine && (opts.evalBar || opts.bestMoveArrow)) || isCoachMode) && !thinking && viewingLatest && chess.turn() === humanColor && snap.fen !== lastEvalFen) {
       runOptionalEval();
     }
 
@@ -774,15 +806,29 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
     }
 
     let statusText;
-    if (gameOver) statusText = endText;
-    else if (!viewingLatest) statusText = `Viewing move ${activePly} of ${maxPly} — press End to keep playing.`;
-    else if (thinking) statusText = `${botShortName(rating)} is thinking...`;
-    else if (chess.inCheck()) statusText = "Your turn — check!";
-    else statusText = "Your turn — drag or tap to move.";
+    let statusColor = "var(--text)";
+    if (gameOver) {
+      statusText = endText;
+      statusColor = "var(--cyan-bright)";
+    } else if (engineError) {
+      statusText = engineError;
+      statusColor = "var(--danger-text)";
+    } else if (!viewingLatest) {
+      statusText = `Viewing move ${activePly} of ${maxPly} — press End to keep playing.`;
+    } else if (thinking) {
+      statusText = engineLoading
+        ? "Loading engine (first time may take a moment)..."
+        : `${botShortName(rating)} is thinking...`;
+    } else if (chess.inCheck()) {
+      statusText = "Your turn — check!";
+    } else {
+      statusText = "Your turn — drag or tap to move.";
+    }
 
     s.statusEl.textContent = statusText;
-    s.statusEl.style.color = gameOver ? "var(--cyan-bright)" : "var(--text)";
+    s.statusEl.style.color = statusColor;
 
+    s.retryBtn.hidden = !(engineError && !gameOver && !thinking && chess.turn() !== humanColor);
     s.undoBtn.disabled = thinking || maxPly === 0 || gameOver;
     s.resignBtn.disabled = gameOver;
     s.reviewBtn.hidden = !(gameOver && maxPly > 0);

@@ -609,10 +609,21 @@ export function createStockfish() {
   const worker = new Worker(WORKER_PATH);
   let ready = false;
   let disposed = false;
+  let workerError = null;
   let currentListeners = new Set();
+  let errorListeners = new Set();
+
+  function failAll(err) {
+    if (!workerError) workerError = err;
+    console.error("Stockfish worker error:", err);
+    for (const rejectFn of [...errorListeners]) {
+      errorListeners.delete(rejectFn);
+      rejectFn(err);
+    }
+  }
 
   function send(cmd) {
-    if (!disposed) worker.postMessage(cmd);
+    if (!disposed && !workerError) worker.postMessage(cmd);
   }
 
   worker.onmessage = (event) => {
@@ -621,31 +632,51 @@ export function createStockfish() {
     for (const fn of [...currentListeners]) fn(line);
   };
 
+  worker.onerror = (event) => {
+    const msg = event?.message || "Failed to load Stockfish Web Worker.";
+    failAll(new Error(msg));
+  };
+
+  worker.onmessageerror = () => {
+    failAll(new Error("Stockfish worker message error."));
+  };
+
   function waitFor(predicate, timeoutMs = 120000) {
     return new Promise((resolve, reject) => {
       if (disposed) return reject(new Error("Engine closed"));
+      if (workerError) return reject(workerError);
       let timer;
+      const cleanup = () => {
+        clearTimeout(timer);
+        currentListeners.delete(listener);
+        errorListeners.delete(onError);
+      };
       const listener = (line) => {
         if (predicate(line)) {
-          clearTimeout(timer);
-          currentListeners.delete(listener);
+          cleanup();
           resolve(line);
         }
       };
+      const onError = (err) => {
+        cleanup();
+        reject(err);
+      };
       currentListeners.add(listener);
+      errorListeners.add(onError);
       timer = setTimeout(() => {
-        currentListeners.delete(listener);
+        cleanup();
         reject(new Error("Engine timed out"));
       }, timeoutMs);
     });
   }
 
   async function init() {
+    if (workerError) throw workerError;
     if (ready) return;
     send("uci");
-    await waitFor((l) => l === "uciok", 30000);
+    await waitFor((l) => l === "uciok", 90000);
     send("isready");
-    await waitFor((l) => l === "readyok", 15000);
+    await waitFor((l) => l === "readyok", 30000);
     ready = true;
   }
 
@@ -764,6 +795,7 @@ export function createStockfish() {
     if (disposed) return;
     disposed = true;
     currentListeners.clear();
+    errorListeners.clear();
     try {
       worker.postMessage("quit");
     } catch {
@@ -777,5 +809,6 @@ export function createStockfish() {
     analyze,
     stop,
     dispose,
+    isReady: () => ready,
   };
 }
