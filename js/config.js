@@ -4,6 +4,7 @@
 
 export const CONFIG = {
   TEAM_NAME: "ETEI chess team",
+  PUBLIC_SITE_NAME: "Forge Chess",
   SITE_URL: "https://chess.alboup.com/",
   SUPABASE_URL: "https://dsmjbhsuddtlmlklrlxo.supabase.co",
   SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRzbWpiaHN1ZGR0bG1sa2xybHhvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTgyMjgyNzksImV4cCI6MjExMzgwNDI3OX0.GMcwO90xqf-i6KOy-PpdBH3ujJfo2T7l1mLpqzDqu0A",

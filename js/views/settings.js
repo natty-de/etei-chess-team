@@ -1,7 +1,7 @@
 import { createChangePasswordCard, createRecoveryEmailCard } from "../account-security.js";
 import { alertBox, clear, el } from "../dom.js";
 import { createNavIcon } from "../icons.js";
-import { saveMyPreferences } from "../supabase.js";
+import { saveMyPreferences, socialAction } from "../supabase.js";
 import {
   ACCENT_PRESETS,
   BOARD_THEMES,
@@ -32,6 +32,7 @@ export function renderSettings(container, { profile, currentPrefs, onPrefsChange
   const sections = [
     ["theme", "Theme"],
     ["security", "Security"],
+    ["ai", "AI Coach Key"],
     ["help", "Help"],
   ];
 
@@ -192,11 +193,85 @@ export function renderSettings(container, { profile, currentPrefs, onPrefsChange
     );
   }
 
+  async function renderAiKeySection() {
+    clear(contentSlot);
+    if (!profile) {
+      contentSlot.appendChild(
+        el("section", { class: "card stack-sm" }, el("h2", { text: "AI Coach Key" }), el("a", { href: "#/login", class: "btn btn-primary btn-sm", text: "Log in" })),
+      );
+      return;
+    }
+    const card = el("section", { class: "card stack-sm" }, el("h2", { text: "AI Coach Key (Gemini)" }));
+    const errSlot = el("div");
+    let status = { has_key: false, key_hint: "", encryption_configured: true };
+    try {
+      status = await socialAction({ action: "get_ai_key_status" });
+    } catch {}
+    if (!status.encryption_configured) {
+      card.appendChild(alertBox("Server secret COACH_KEY_SECRET is not configured yet.", "warn"));
+    }
+    if (status.has_key) {
+      card.appendChild(
+        el("div", { class: "report-details-box row-between" },
+          el("span", { class: "small", text: `Saved key: ${status.key_hint}` }),
+          el("span", { class: "badge badge-cyan", text: "Active" }),
+        ),
+      );
+      card.appendChild(
+        el("div", { class: "row" },
+          el("button", {
+            type: "button",
+            class: "btn btn-sm btn-danger",
+            text: "Delete key",
+            onClick: async () => {
+              await socialAction({ action: "delete_ai_key" });
+              renderAiKeySection();
+            },
+          }),
+          el("a", { href: "#/gemini-guide", class: "btn btn-sm btn-ghost", text: "How to get a key" }),
+        ),
+      );
+    } else {
+      const check18 = el("input", { type: "checkbox", id: "confirm-18-plus" });
+      const keyInput = el("input", { type: "password", class: "input", placeholder: "Paste your Google Gemini API key", required: true });
+      const saveBtn = el("button", { type: "submit", class: "btn btn-primary btn-sm", text: "Save encrypted key" });
+      card.appendChild(errSlot);
+      card.appendChild(
+        el("form", {
+          class: "stack-sm",
+          onSubmit: async (e) => {
+            e.preventDefault();
+            clear(errSlot);
+            if (!check18.checked) {
+              errSlot.appendChild(alertBox("Confirm you are 18+ to add a Gemini API key.", "error"));
+              return;
+            }
+            saveBtn.disabled = true;
+            try {
+              await socialAction({ action: "save_ai_key", api_key: keyInput.value.trim(), confirmed_18_plus: true });
+              keyInput.value = "";
+              renderAiKeySection();
+            } catch (err) {
+              errSlot.appendChild(alertBox(err.message || "Could not save key.", "error"));
+              saveBtn.disabled = false;
+            }
+          },
+        },
+        el("label", { class: "row small", for: "confirm-18-plus", style: "gap: 0.45rem; cursor: pointer;" }, check18, el("span", { text: "I confirm I am 18 years of age or older." })),
+        keyInput,
+        el("div", { class: "row" }, saveBtn, el("a", { href: "#/gemini-guide", class: "btn btn-sm btn-ghost", text: "How to get a key" })),
+        ),
+      );
+    }
+    contentSlot.appendChild(card);
+  }
+
   function renderSection() {
     clear(msgSlot);
     renderNav();
     if (activeSection === "theme") renderThemeSection();
     else if (activeSection === "security") renderSecuritySection();
+    else if (activeSection === "ai") renderAiKeySection();
     else renderHelpSection();
   }
 

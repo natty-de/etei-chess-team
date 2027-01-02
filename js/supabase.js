@@ -159,6 +159,109 @@ export function activityAction(payload, { requireAuth = false } = {}) {
   return callFunction("activity", payload, { requireAuth });
 }
 
+export function socialAction(payload, { requireAuth = true } = {}) {
+  return callFunction("social", payload, { requireAuth });
+}
+
+export async function signInWithEmailPassword(email, password) {
+  const sb = getSupabase();
+  if (!sb) throw new Error("App is not connected to Supabase yet.");
+  const { data, error } = await sb.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
+  if (error) throw new Error(error.message || "Incorrect email or password.");
+  const profile = await fetchMyProfile();
+  if (!profile || !profile.active) {
+    await sb.auth.signOut();
+    throw new Error("Account is inactive or not verified yet.");
+  }
+  return { user: data.user, profile };
+}
+
+export async function signInWithOAuthProvider(provider) {
+  const sb = getSupabase();
+  if (!sb) throw new Error("App is not connected to Supabase yet.");
+  const { error } = await sb.auth.signInWithOAuth({
+    provider,
+    options: { redirectTo: CONFIG.SITE_URL },
+  });
+  if (error) throw new Error(error.message || `${provider} sign-in is not enabled yet.`);
+}
+
+export async function fetchMyAccountMeta() {
+  const sb = getSupabase();
+  if (!sb) return null;
+  const { data: sessionData } = await sb.auth.getSession();
+  if (!sessionData?.session) return null;
+  const { data, error } = await sb.rpc("get_my_account_meta");
+  if (error) return null;
+  return Array.isArray(data) ? data[0] || null : data;
+}
+
+export async function fetchCoachDeepReview(gameKey) {
+  const sb = getSupabase();
+  if (!sb || !gameKey) return null;
+  const { data, error } = await sb
+    .from("coach_deep_reviews")
+    .select("id, game_key, pgn, explanations_json, created_at")
+    .eq("game_key", gameKey)
+    .maybeSingle();
+  if (error) return null;
+  return data || null;
+}
+
+export async function saveCoachDeepReview({ gameKey, pgn, explanations }) {
+  const sb = getSupabase();
+  if (!sb || !gameKey) return null;
+  const { data: sessionData } = await sb.auth.getSession();
+  const userId = sessionData?.session?.user?.id;
+  if (!userId) return null;
+  const { data } = await sb
+    .from("coach_deep_reviews")
+    .upsert({ user_id: userId, game_key: gameKey, pgn: pgn || "", explanations_json: explanations || [] }, { onConflict: "user_id,game_key" })
+    .select()
+    .single();
+  return data || null;
+}
+
+export async function fetchCoachHabits() {
+  const sb = getSupabase();
+  if (!sb) return [];
+  const { data, error } = await sb
+    .from("coach_habits")
+    .select("id, category, count, improved_count, last_fen, last_seen_at")
+    .order("count", { ascending: false });
+  if (error) return [];
+  return data || [];
+}
+
+export async function upsertCoachHabit({ category, lastFen = null, improved = false }) {
+  const sb = getSupabase();
+  if (!sb || !category) return null;
+  const { data: sessionData } = await sb.auth.getSession();
+  const userId = sessionData?.session?.user?.id;
+  if (!userId) return null;
+  const { data: existing } = await sb
+    .from("coach_habits")
+    .select("id, count, improved_count")
+    .eq("user_id", userId)
+    .eq("category", category)
+    .maybeSingle();
+  const nextCount = Number(existing?.count || 0) + (improved ? 0 : 1);
+  const nextImproved = Number(existing?.improved_count || 0) + (improved ? 1 : 0);
+  const { data } = await sb
+    .from("coach_habits")
+    .upsert({
+      user_id: userId,
+      category,
+      count: Math.max(1, nextCount),
+      improved_count: nextImproved,
+      last_fen: lastFen,
+      last_seen_at: new Date().toISOString(),
+    }, { onConflict: "user_id,category" })
+    .select()
+    .single();
+  return data || null;
+}
+
 // ---------------- Wave 4: Saved coach chats & My Coach cache ----------------
 
 export async function listCoachConversations() {
