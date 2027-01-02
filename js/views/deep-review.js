@@ -344,7 +344,7 @@ export function renderDeepReview(container, { profile }) {
       }
       card.appendChild(list);
     }
-    card.appendChild(el("div", { class: "row" }, el("a", { href: "#/play-coach", class: "btn btn-sm", text: "Training game (Play Coach)" })));
+    card.appendChild(el("div", { class: "row" }, el("a", { href: "#/play-coach?train=1", class: "btn btn-sm btn-primary", text: "Training game (weak spots)" })));
     bodySlot.appendChild(card);
   }
 

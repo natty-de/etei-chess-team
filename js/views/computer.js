@@ -28,6 +28,7 @@ import { showGameOverModal } from "../game-over-modal.js";
 import { loadOpeningsBook, lookupBookMove } from "../openings.js";
 import { playSound } from "../sound.js";
 import { setPendingComputerReview } from "./review.js";
+import { fetchCoachHabits, upsertCoachHabit } from "../supabase.js";
 
 const COACH_MUTE_KEY = "chess_team_computer_coach_muted";
 const RATING_KEY = "chess_team_engine_rating";
@@ -48,10 +49,11 @@ function describeRating(r) {
  * - mode === "computer": Play vs computer (NO coach talk)
  * - mode === "coach": Play Coach (live talking coach + replies)
  */
-export function renderComputer(container, { profile, mode = "computer" } = {}) {
+export function renderComputer(container, { profile, mode = "computer", trainMode = false } = {}) {
   const isCoachMode = mode === "coach";
   const isPlayerAccount = Boolean(profile && profile.active && profile.role === "player");
-  const pageTitle = isCoachMode ? "Play Coach" : "Play vs computer";
+  const pageTitle = isCoachMode ? (trainMode ? "Training Game" : "Play Coach") : "Play vs computer";
+  let topHabit = null;
   const botShortName = (r) => (isCoachMode ? `Coach (~${r})` : `Computer (~${r})`);
 
   clear(container);
@@ -208,6 +210,10 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
       blackName: bName,
       pgn: chess.pgn(),
       reviewHref: "#/computer/review",
+      onRematch: () => {
+        selectedColorChoice = humanColor === "w" ? "b" : "w";
+        startNewGame();
+      },
     });
     return true;
   }
@@ -519,6 +525,10 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
           blackName: bName,
           pgn: chess.pgn(),
           reviewHref: "#/computer/review",
+          onRematch: () => {
+            selectedColorChoice = humanColor === "w" ? "b" : "w";
+            startNewGame();
+          },
         });
       },
     });
@@ -711,8 +721,11 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
           const curHumanWin = humanColor === "w" ? scoreToWinChance(res.score) : 100 - scoreToWinChance(res.score);
           const drop = prevHumanScore - curHumanWin;
           if (drop >= 18) {
-            coach.setComment(`Watch out — evaluation swung sharply (${formatScore(res.score)}). Ask "Why was this bad?" or "What was better?".`);
+            const cat = trainMode && topHabit?.category ? topHabit.category : "Blunder";
+            if (isCoachMode) upsertCoachHabit({ category: cat, lastFen: snap.fen, improved: false }).catch(() => {});
+            coach.setComment(`Watch out (${cat}) — eval swung sharply (${formatScore(res.score)}). Ask "What was better?".`);
           } else if (drop <= -18) {
+            if (trainMode && topHabit?.category) upsertCoachHabit({ category: topHabit.category, improved: true }).catch(() => {});
             coach.setComment(`Nice chance! Your position jumped to ${formatScore(res.score)}. Ask for a hint if you want.`);
           }
           prevHumanScore = curHumanWin;
@@ -887,6 +900,12 @@ export function renderComputer(container, { profile, mode = "computer" } = {}) {
       clear(container);
       renderEngineLockedView(container, activeId, pageTitle);
       return;
+    }
+    if (isCoachMode && trainMode) {
+      try {
+        const habits = await fetchCoachHabits();
+        topHabit = habits[0] || null;
+      } catch {}
     }
     renderSetup();
   })();

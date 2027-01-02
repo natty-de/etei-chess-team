@@ -134,7 +134,7 @@ export function renderLogin(container, { onSignedIn, currentProfile }) {
         type: "button",
         class: "btn btn-sm",
         style: "flex: 1;",
-        text: "Continue with Google",
+        text: "Google",
         onClick: async () => {
           clear(msgSlot);
           try { await signInWithOAuthProvider("google"); }
@@ -145,11 +145,22 @@ export function renderLogin(container, { onSignedIn, currentProfile }) {
         type: "button",
         class: "btn btn-sm",
         style: "flex: 1;",
-        text: "Continue with Facebook",
+        text: "Facebook",
         onClick: async () => {
           clear(msgSlot);
           try { await signInWithOAuthProvider("facebook"); }
           catch (err) { msgSlot.appendChild(alertBox(err.message || "Facebook sign-in requires OAuth setup.", "warn")); }
+        },
+      }),
+      el("button", {
+        type: "button",
+        class: "btn btn-sm",
+        style: "flex: 1;",
+        text: "Microsoft",
+        onClick: async () => {
+          clear(msgSlot);
+          try { await signInWithOAuthProvider("azure"); }
+          catch (err) { msgSlot.appendChild(alertBox(err.message || "Microsoft sign-in requires OAuth setup.", "warn")); }
         },
       }),
     ),

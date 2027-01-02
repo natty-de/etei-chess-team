@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
 import { corsHeaders, errorResponse, jsonResponse } from "../_shared/cors.ts";
+import { sendGmailSmtp } from "../_shared/smtp.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -95,9 +96,41 @@ Deno.serve(async (req: Request) => {
       return errorResponse("Could not create profile.", 500);
     }
 
+    // Send verification email via existing Gmail SMTP (no extra Supabase SMTP setup required)
+    let emailSent = false;
+    const smtpUser = Deno.env.get("GMAIL_SMTP_USER") || "";
+    const smtpPass = Deno.env.get("GMAIL_APP_PASSWORD") || "";
+    const siteUrl = Deno.env.get("SITE_URL") || "https://chess.alboup.com/";
+    if (smtpUser && smtpPass) {
+      try {
+        const { data: linkData } = await admin.auth.admin.generateLink({
+          type: "signup",
+          email,
+          password,
+          options: { redirectTo: siteUrl },
+        });
+        const verifyUrl = linkData?.properties?.action_link;
+        if (verifyUrl) {
+          await sendGmailSmtp({
+            user: smtpUser,
+            appPassword: smtpPass,
+            to: email,
+            subject: "Verify your Forge Chess email",
+            textBody: `Hi ${displayName},\n\nClick this link to verify your email address:\n${verifyUrl}\n`,
+          });
+          emailSent = true;
+        }
+      } catch (mailErr) {
+        console.error("signup verify email error:", mailErr);
+      }
+    }
+
     return jsonResponse({
       created: true,
-      message: "Account created! Please verify your email address if email confirmation is enabled, then log in.",
+      email_sent: emailSent,
+      message: emailSent
+        ? "Account created! Check your email to verify your address, then log in."
+        : "Account created! Email verification link could not be sent right now.",
       username,
     });
   }

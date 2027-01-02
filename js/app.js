@@ -8,7 +8,7 @@ import { createHelpWidget } from "./help-widget.js";
 import { createBrandMark } from "./pieces.js";
 import { createPresenceManager } from "./presence.js";
 import { setMuted } from "./sound.js";
-import { fetchMyPreferences, fetchMyProfile, getSupabase, signOut } from "./supabase.js";
+import { fetchMyAccountMeta, fetchMyPreferences, fetchMyProfile, getSupabase, signOut } from "./supabase.js";
 import { applyTheme, loadLocalPrefs, normalizePrefs, saveLocalPrefs } from "./theme.js";
 import { renderAdmin } from "./views/admin.js";
 import { renderAnalysis } from "./views/analysis.js";
@@ -35,6 +35,7 @@ const appEl = document.getElementById("app");
 const drawerRoot = document.getElementById("drawer-root");
 
 let currentProfile = null;
+let currentAccountMeta = null;
 let currentPrefs = applyTheme(loadLocalPrefs());
 let routeCleanup = null;
 let drawerOpen = false;
@@ -118,7 +119,7 @@ function parseRoute() {
   if (parts[0] === "settings") return { name: "settings" };
   if (parts[0] === "computer" && parts[1] === "review") return { name: "computer-review" };
   if (parts[0] === "computer") return { name: "computer" };
-  if (parts[0] === "play-coach") return { name: "play-coach" };
+  if (parts[0] === "play-coach") return { name: "play-coach", trainMode: params.get("train") === "1" };
   if (parts[0] === "analysis") return { name: "analysis", gameId: params.get("game") || null, fen: params.get("fen") || null };
   if (parts[0] === "credits") return { name: "credits" };
   if (parts[0] === "player" && parts[1]) return { name: "player", id: parts[1] };
@@ -188,6 +189,7 @@ function openDrawer() {
             presence.stop();
             await signOut();
             currentProfile = null;
+            currentAccountMeta = null;
             helpWidget.syncAccount(null);
             window.location.hash = "#/";
             renderRoute();
@@ -428,21 +430,41 @@ function renderRoute() {
 
   switch (route.name) {
     case "home":
-      renderHome(viewTarget, { profile: currentProfile });
+      renderHome(viewTarget, { profile: currentProfile, accountMeta: currentAccountMeta });
       break;
     case "players":
+      if (currentProfile && currentProfile.role !== "admin" && currentAccountMeta?.is_team_member === false) {
+        viewTarget.appendChild(alertBox("Team pages are private to ETEI team members.", "warn"));
+        break;
+      }
       routeCleanup = renderPlayers(viewTarget, { profile: currentProfile, presence });
       break;
     case "player":
+      if (currentProfile && currentProfile.role !== "admin" && currentAccountMeta?.is_team_member === false) {
+        viewTarget.appendChild(alertBox("Team pages are private to ETEI team members.", "warn"));
+        break;
+      }
       renderPlayer(viewTarget, route.id, { profile: currentProfile, presence });
       break;
     case "chat":
+      if (currentProfile && currentProfile.role !== "admin" && currentAccountMeta?.is_team_member === false) {
+        viewTarget.appendChild(alertBox("Chat is for ETEI team members only.", "warn"));
+        break;
+      }
       routeCleanup = renderChat(viewTarget, { profile: currentProfile, presence, chatNotifier, mode: "list" });
       break;
     case "chat-team":
+      if (currentProfile && currentProfile.role !== "admin" && currentAccountMeta?.is_team_member === false) {
+        viewTarget.appendChild(alertBox("Chat is for ETEI team members only.", "warn"));
+        break;
+      }
       routeCleanup = renderChat(viewTarget, { profile: currentProfile, presence, chatNotifier, mode: "team" });
       break;
     case "chat-dm":
+      if (currentProfile && currentProfile.role !== "admin" && currentAccountMeta?.is_team_member === false) {
+        viewTarget.appendChild(alertBox("Chat is for ETEI team members only.", "warn"));
+        break;
+      }
       routeCleanup = renderChat(viewTarget, {
         profile: currentProfile,
         presence,
@@ -461,7 +483,7 @@ function renderRoute() {
       routeCleanup = renderComputer(viewTarget, { profile: currentProfile, mode: "computer" });
       break;
     case "play-coach":
-      routeCleanup = renderComputer(viewTarget, { profile: currentProfile, mode: "coach" });
+      routeCleanup = renderComputer(viewTarget, { profile: currentProfile, mode: "coach", trainMode: route.trainMode });
       break;
     case "computer-review":
       routeCleanup = renderReview(viewTarget, null, { profile: currentProfile, isComputer: true });
@@ -501,6 +523,7 @@ function renderRoute() {
         currentProfile,
         onSignedIn: async (profile) => {
           currentProfile = profile;
+          currentAccountMeta = await fetchMyAccountMeta().catch(() => null);
           helpWidget.syncAccount(profile);
           logActivityEvent("login");
           await syncAccountPreferences();
@@ -560,9 +583,11 @@ async function init() {
       if (currentProfile && !currentProfile.active) {
         await signOut();
         currentProfile = null;
+        currentAccountMeta = null;
         helpWidget.syncAccount(null);
       } else if (currentProfile) {
         helpWidget.syncAccount(currentProfile);
+        currentAccountMeta = await fetchMyAccountMeta().catch(() => null);
         // Do not block first paint on preference sync
         syncAccountPreferences().catch(() => {});
         presence.start(currentProfile);
@@ -589,6 +614,7 @@ async function init() {
       sb.auth.onAuthStateChange((event) => {
         if (event === "SIGNED_OUT") {
           currentProfile = null;
+          currentAccountMeta = null;
           helpWidget.syncAccount(null);
           presence.stop();
           challengeNotifier.stop();

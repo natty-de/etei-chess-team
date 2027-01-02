@@ -18,10 +18,36 @@ import {
   fetchStandings,
 } from "../supabase.js";
 
-export async function renderHome(container, { profile = null } = {}) {
+export async function renderHome(container, { profile = null, accountMeta = null } = {}) {
   clear(container);
 
   const isPlayer = Boolean(profile && profile.active && profile.role === "player");
+  const isTeamViewer = Boolean(profile && profile.active && (profile.role === "admin" || accountMeta?.is_team_member !== false));
+
+  // Wave 2b: Public users and visitors see Forge Chess lobby (never ETEI team standings/data).
+  if (!isTeamViewer) {
+    container.appendChild(
+      el(
+        "div",
+        { class: "stack" },
+        el(
+          "section",
+          { class: "card stack-sm" },
+          el("h1", { text: CONFIG.PUBLIC_SITE_NAME || "Forge Chess" }),
+          el(
+            "div",
+            { class: "row" },
+            el("a", { href: "#/computer", class: "btn btn-primary btn-sm", text: "Vs Computer" }),
+            el("a", { href: "#/analysis", class: "btn btn-sm", text: "Analysis" }),
+            profile
+              ? el("a", { href: "#/social", class: "btn btn-sm", text: "Friends & Quick Match" })
+              : el("a", { href: "#/login", class: "btn btn-sm btn-ghost", text: "Log in / Sign up" }),
+          ),
+        ),
+      ),
+    );
+    return;
+  }
 
   const root = el("div", { class: "stack" });
   container.appendChild(root);
@@ -34,11 +60,6 @@ export async function renderHome(container, { profile = null } = {}) {
         "div",
         {},
         el("h1", { text: CONFIG.TEAM_NAME }),
-        el("p", {
-          class: "muted small",
-          style: "margin: 0.15rem 0 0;",
-          text: "Standings and finished games",
-        }),
       ),
       el(
         "div",

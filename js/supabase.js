@@ -179,10 +179,9 @@ export async function signInWithEmailPassword(email, password) {
 export async function signInWithOAuthProvider(provider) {
   const sb = getSupabase();
   if (!sb) throw new Error("App is not connected to Supabase yet.");
-  const { error } = await sb.auth.signInWithOAuth({
-    provider,
-    options: { redirectTo: CONFIG.SITE_URL },
-  });
+  const options = { redirectTo: CONFIG.SITE_URL };
+  if (provider === "azure") options.scopes = "email";
+  const { error } = await sb.auth.signInWithOAuth({ provider, options });
   if (error) throw new Error(error.message || `${provider} sign-in is not enabled yet.`);
 }
 

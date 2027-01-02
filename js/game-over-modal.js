@@ -31,6 +31,7 @@ export function showGameOverModal({
   pgn,
   reviewHref,
   onOpenReview = null,
+  onRematch = null,
 }) {
   const root = document.getElementById("modal-root");
   if (!root) return;
@@ -75,6 +76,10 @@ export function showGameOverModal({
     },
   });
 
+  const rematchBtn = typeof onRematch === "function"
+    ? el("button", { type: "button", class: "btn", text: "Rematch", onClick: () => { closeModal(); onRematch(); } })
+    : null;
+
   const closeBtn = el("button", {
     type: "button",
     class: "btn btn-ghost",
@@ -113,7 +118,7 @@ export function showGameOverModal({
     ),
     progressWrap,
     statsSlot,
-    el("div", { class: "row", style: "justify-content: flex-end; margin-top: 0.35rem;" }, closeBtn, reviewBtn),
+    el("div", { class: "row", style: "justify-content: flex-end; margin-top: 0.35rem;" }, rematchBtn, closeBtn, reviewBtn),
   );
 
   const backdrop = el(

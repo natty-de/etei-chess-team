@@ -922,14 +922,34 @@ export function renderGame(container, gameId, { profile }) {
       clear(s.modeControlsSlot);
 
       if (game.status === "finished") {
-        if (maxPly > 0) {
+        const oppId = game.white_id === profile?.id ? game.black_id : game.white_id;
+        const rematchBtn = (isParticipant && oppId && profile?.role === "player")
+          ? el("button", {
+            type: "button",
+            class: "btn btn-sm",
+            text: "Rematch",
+            onClick: async () => {
+              await runAction({
+                action: "challenge",
+                opponent_id: oppId,
+                mode: game.mode,
+                time_initial_ms: game.time_initial_ms,
+                time_increment_ms: game.time_increment_ms,
+              }, "Rematch challenge sent!");
+            },
+          })
+          : null;
+        if (maxPly > 0 || rematchBtn) {
           s.modeControlsSlot.appendChild(
             el("div", { class: "row" },
-              el("a", {
-                href: `#/game/${game.id}/review`,
-                class: "btn btn-sm btn-primary",
-                text: "Review game",
-              }),
+              maxPly > 0
+                ? el("a", {
+                  href: `#/game/${game.id}/review`,
+                  class: "btn btn-sm btn-primary",
+                  text: "Review game",
+                })
+                : null,
+              rematchBtn,
             ),
           );
         }

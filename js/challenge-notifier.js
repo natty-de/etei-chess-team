@@ -1,6 +1,6 @@
 import { el, formatMode, formatTimeControl } from "./dom.js";
 import { createNavIcon } from "./icons.js";
-import { fetchMyGames, fetchProfilesByIds, gameAction, getSupabase } from "./supabase.js";
+import { fetchMyGames, fetchProfilesByIds, gameAction, getSupabase, socialAction } from "./supabase.js";
 
 export const CHALLENGE_EXPIRE_MS = 10 * 60 * 1000;
 const TOAST_DURATION_MS = 8000;
@@ -23,8 +23,10 @@ export function createChallengeNotifier({ onPendingChange }) {
   let expiryTimer = null;
   let hasPending = false;
   const seenChallengeIds = new Set();
+  const seenFriendReqIds = new Set();
   const activeToasts = new Map(); // gameId -> { node, timer }
   let initializedForId = null;
+  let friendChannel = null;
 
   function getToastRoot() {
     let root = document.getElementById("toast-root");
@@ -209,6 +211,37 @@ export function createChallengeNotifier({ onPendingChange }) {
 
       setPending(incomingPending.length > 0);
       scheduleExpiryCheck(incomingPending);
+
+      // Friend request notifications
+      try {
+        const fRes = await socialAction({ action: "list_friends" });
+        const incomingFriends = (fRes?.friends || []).filter((f) => f.status === "pending" && f.incoming);
+        for (const f of incomingFriends) {
+          if (!seenFriendReqIds.has(f.id)) {
+            seenFriendReqIds.add(f.id);
+            if (!isInitial && allowToast) {
+              const tKey = `fr-${f.id}`;
+              if (!activeToasts.has(tKey)) {
+                const acceptF = el("button", {
+                  type: "button", class: "btn btn-sm btn-primary", text: "Accept",
+                  onClick: async () => { await socialAction({ action: "respond_friend", friendship_id: f.id, accept: true }).catch(() => {}); removeToast(tKey); },
+                });
+                const declineF = el("button", {
+                  type: "button", class: "btn btn-sm btn-ghost", text: "Decline",
+                  onClick: async () => { await socialAction({ action: "respond_friend", friendship_id: f.id, accept: false }).catch(() => {}); removeToast(tKey); },
+                });
+                const node = el("div", { class: "challenge-toast stack-sm", role: "status" },
+                  el("strong", { text: `Friend request: ${f.display_name}` }),
+                  el("div", { class: "row" }, acceptF, declineF),
+                );
+                getToastRoot().appendChild(node);
+                activeToasts.set(tKey, { node, timer: window.setTimeout(() => removeToast(tKey), TOAST_DURATION_MS) });
+              }
+            }
+          }
+        }
+        if (incomingFriends.length > 0) setPending(true);
+      } catch {}
     } catch {
       // Ignore transient network errors
     }
@@ -242,6 +275,12 @@ export function createChallengeNotifier({ onPendingChange }) {
         .subscribe((status) => {
           if (status === "SUBSCRIBED") refresh(false);
         });
+      friendChannel = sb
+        .channel(`friend-notify-${profile.id}`)
+        .on("postgres_changes", { event: "INSERT", schema: "public", table: "friendships" }, (payload) => {
+          if (payload?.new?.addressee_id === activeProfile?.id) refresh(true);
+        })
+        .subscribe();
     }
 
     document.addEventListener("visibilitychange", onVisible);
@@ -260,6 +299,7 @@ export function createChallengeNotifier({ onPendingChange }) {
     activeProfile = null;
     initializedForId = null;
     seenChallengeIds.clear();
+    seenFriendReqIds.clear();
     clearAllToasts();
     if (expiryTimer) {
       window.clearTimeout(expiryTimer);
@@ -269,6 +309,10 @@ export function createChallengeNotifier({ onPendingChange }) {
     if (channel && sb) {
       sb.removeChannel(channel);
       channel = null;
+    }
+    if (friendChannel && sb) {
+      sb.removeChannel(friendChannel);
+      friendChannel = null;
     }
     document.removeEventListener("visibilitychange", onVisible);
     window.removeEventListener("online", onOnline);
